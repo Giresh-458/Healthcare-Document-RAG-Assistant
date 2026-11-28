@@ -1,0 +1,20 @@
+name: Streamlit Keep Alive
+
+on:
+  schedule:
+    - cron: "0 */8 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  ping:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Ping Streamlit app
+        run: |
+          curl --location --fail --silent --show-error \
+            --retry 3 --retry-delay 10 --max-time 90 \
+            "https://healthcare-ragdoc.streamlit.app/" -o /dev/null
