@@ -2,19 +2,67 @@ name: Streamlit Keep Alive
 
 on:
   schedule:
-    - cron: "17 * * * *"
+    - cron: "17,47 * * * *"
   workflow_dispatch:
 
 permissions:
   contents: read
 
+concurrency:
+  group: streamlit-keep-alive
+  cancel-in-progress: true
+
 jobs:
-  ping:
+  visit:
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 8
     steps:
-      - name: Ping Streamlit app
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+
+      - name: Install browser
         run: |
-          curl --location --fail --silent --show-error \
-            --retry 3 --retry-delay 10 --max-time 90 \
-            "https://healthcare-ragdoc.streamlit.app/" -o /dev/null
+          npm init -y
+          npm install playwright
+          npx playwright install --with-deps chromium
+
+      - name: Visit app and wake it if sleeping
+        env:
+          APP_URL: "https://healthcare-ragdoc.streamlit.app/"
+        run: |
+          node <<'NODE'
+          const { chromium } = require("playwright");
+
+          (async () => {
+            const browser = await chromium.launch({ headless: true });
+            const page = await browser.newPage();
+
+            try {
+              console.log("Opening " + process.env.APP_URL);
+              await page.goto(process.env.APP_URL, {
+                waitUntil: "domcontentloaded",
+                timeout: 90000
+              });
+
+              const wakeButton = page.getByRole("button", {
+                name: /yes, get this app back up/i
+              });
+
+              if (await wakeButton.count()) {
+                console.log("App appears asleep. Attempting the wake-up button.");
+                await wakeButton.first().click({ timeout: 15000 });
+                await page.waitForTimeout(60000);
+              } else {
+                console.log("No sleep screen detected; app page was visited.");
+                await page.waitForTimeout(20000);
+              }
+            } finally {
+              await browser.close();
+            }
+          })().catch((error) => {
+            console.error(error);
+            process.exit(1);
+          });
+          NODE
