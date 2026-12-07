@@ -31,31 +31,48 @@ class RateLimiter:
 
         A limit of 0 or less disables the check.
         """
-        if limit_per_minute <= 0:
+        return self._check_all([((scope, key), limit_per_minute)], now)
+
+    def check_session_and_global(
+        self, scope: str, session_key: str, per_session: int, global_limit: int,
+        now: Optional[float] = None,
+    ) -> Optional[int]:
+        """Apply a per-session and a global limit together. None if allowed.
+
+        A hit is recorded against both limits only when both allow it, so a
+        request rejected by the global limit does not use up the session's quota.
+        """
+        return self._check_all(
+            [((scope, f"session:{session_key}"), per_session), ((scope, "global"), global_limit)],
+            now,
+        )
+
+    def _check_all(self, limits, now: Optional[float]) -> Optional[int]:
+        limits = [(key, limit) for key, limit in limits if limit > 0]
+        if not limits:
             return None
         now = time.monotonic() if now is None else now
         cutoff = now - _WINDOW_SECONDS
         with self._lock:
-            bucket = self._hits.get((scope, key))
-            if bucket is None:
-                if len(self._hits) >= _MAX_TRACKED_KEYS:
-                    self._evict_idle(cutoff)
-                bucket = self._hits.setdefault((scope, key), deque())
-            while bucket and bucket[0] <= cutoff:
-                bucket.popleft()
-            if len(bucket) >= limit_per_minute:
-                return max(1, int(bucket[0] + _WINDOW_SECONDS - now) + 1)
-            bucket.append(now)
+            # Evict before fetching buckets so none fetched below can be dropped.
+            new_keys = sum(1 for key, _ in limits if key not in self._hits)
+            if new_keys and len(self._hits) + new_keys > _MAX_TRACKED_KEYS:
+                self._evict_idle(cutoff)
+            buckets = []
+            retry_after = None
+            for key, limit in limits:
+                bucket = self._hits.setdefault(key, deque())
+                while bucket and bucket[0] <= cutoff:
+                    bucket.popleft()
+                if len(bucket) >= limit:
+                    wait = max(1, int(bucket[0] + _WINDOW_SECONDS - now) + 1)
+                    retry_after = wait if retry_after is None else max(retry_after, wait)
+                buckets.append(bucket)
+            if retry_after is not None:
+                return retry_after
+            for bucket in buckets:
+                bucket.append(now)
             return None
-
-    def check_session_and_global(
-        self, scope: str, session_key: str, per_session: int, global_limit: int
-    ) -> Optional[int]:
-        """Apply a per-session limit, then the global limit. None if allowed."""
-        retry_after = self.check(scope, f"session:{session_key}", per_session)
-        if retry_after is None:
-            retry_after = self.check(scope, "global", global_limit)
-        return retry_after
 
     def _evict_idle(self, cutoff: float) -> None:
         idle = [k for k, b in self._hits.items() if not b or b[-1] <= cutoff]

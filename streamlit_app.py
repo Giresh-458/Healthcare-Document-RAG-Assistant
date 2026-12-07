@@ -598,6 +598,10 @@ with tab1:
 
 with tab2:
     st.markdown("### View Indexed Documents")
+    # Set before st.rerun() by the delete button, shown once after the reload.
+    flash = st.session_state.pop("viewer_flash", None)
+    if flash:
+        st.success(flash)
     try:
         docs_res = requests.get(f"{API_URL}/documents", params={"session_id": st.session_state.session_id}, headers=_api_headers(), timeout=3)
         if docs_res.status_code == 200:
@@ -617,7 +621,7 @@ with tab2:
                                 timeout=30,
                             )
                             if del_res.status_code == 200:
-                                st.success(f"Deleted {selected_doc['document_name']}.")
+                                st.session_state["viewer_flash"] = f"Deleted {selected_doc['document_name']}."
                                 st.rerun()
                             else:
                                 st.error(f"Could not delete (HTTP {del_res.status_code}): {del_res.text}")

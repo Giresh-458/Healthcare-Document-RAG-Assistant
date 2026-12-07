@@ -32,6 +32,25 @@ def test_rate_limiter_allows_up_to_limit_then_blocks_until_window_passes():
     assert rl.check("ask", "s1", 3, now=161.0) is None
 
 
+def test_global_rejection_does_not_use_up_the_session_quota():
+    rl = RateLimiter()
+    # Global cap of 1 is taken by another session.
+    assert rl.check_session_and_global("ask", "other", 5, 1, now=100.0) is None
+    # s1 is rejected by the global limit several times...
+    for t in (101.0, 102.0, 103.0):
+        assert rl.check_session_and_global("ask", "s1", 2, 1, now=t) is not None
+    # ...and once the global window frees up, s1 still has its full quota of 2.
+    assert rl.check_session_and_global("ask", "s1", 2, 100, now=161.0) is None
+    assert rl.check_session_and_global("ask", "s1", 2, 100, now=162.0) is None
+    assert rl.check_session_and_global("ask", "s1", 2, 100, now=163.0) is not None
+
+
+def test_retry_after_reports_the_longer_wait_when_both_limits_are_hit():
+    rl = RateLimiter()
+    assert rl.check_session_and_global("ask", "s", 1, 1, now=100.0) is None
+    assert rl.check_session_and_global("ask", "s", 1, 1, now=130.0) == 31
+
+
 def test_rate_limit_of_zero_disables_the_check():
     rl = RateLimiter()
     for _ in range(100):
@@ -186,6 +205,46 @@ def test_retention_purges_only_expired_uploads(real_collection, tmp_path):
     assert os.path.exists(new_file)
     assert marker.exists()  # dotfiles are never purged
     assert [r["document_id"] for r in vector_store.list_document_records("s")] == ["doc-new"]
+
+
+def _add_legacy_chunk(collection, session, document_id, name):
+    """A chunk as indexed before uploaded_at existed."""
+    collection.add(
+        ids=[f"legacy-{document_id}"],
+        documents=[f"{name} hemoglobin 14 g/dL"],
+        embeddings=[[1.0, 1.0, 0.5]],
+        metadatas=[{"session_id": session, "document_id": document_id, "document_name": name, "page": 1}],
+    )
+
+
+def test_retention_backfills_legacy_chunks_from_stored_file_age(real_collection, tmp_path):
+    now = time.time()
+    _add_legacy_chunk(real_collection, "s", "doc-old", "old.pdf")      # stored file is 10 days old
+    _add_legacy_chunk(real_collection, "s", "doc-recent", "recent.pdf")  # stored file is 1 day old
+    _add_legacy_chunk(real_collection, "s", "doc-nofile", "gone.pdf")    # no stored file
+    for doc_id, name, age_days in (("doc-old", "old.pdf", 10), ("doc-recent", "recent.pdf", 1)):
+        path = upload_path(str(tmp_path), "s", doc_id, name)
+        open(path, "wb").write(b"%PDF-1.4")
+        os.utime(path, (now - age_days * 86400, now - age_days * 86400))
+
+    result = purge_expired(str(tmp_path), retention_days=7, now=now)
+
+    assert result["documents"] == 1
+    remaining = {r["document_id"] for r in vector_store.list_document_records("s")}
+    assert remaining == {"doc-recent", "doc-nofile"}
+    metas = {m["document_id"]: m for m in real_collection.get(include=["metadatas"])["metadatas"]}
+    assert int(now - 86400) - 1 <= metas["doc-recent"]["uploaded_at"] <= int(now - 86400) + 1
+    # Without a file the retention clock starts now: never deleted early.
+    assert metas["doc-nofile"]["uploaded_at"] == int(now)
+    # Original metadata is preserved by the backfill.
+    assert metas["doc-nofile"]["document_name"] == "gone.pdf"
+
+
+def test_backfill_leaves_timestamped_chunks_alone(real_collection):
+    _index("s", "a.pdf", "doc-a")
+    before = real_collection.get(include=["metadatas"])["metadatas"]
+    assert vector_store.backfill_upload_timestamps(lambda meta: 0) == 0
+    assert real_collection.get(include=["metadatas"])["metadatas"] == before
 
 
 def test_retention_disabled_by_default_deletes_nothing(real_collection, tmp_path):

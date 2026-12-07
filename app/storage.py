@@ -2,9 +2,13 @@
 import logging
 import os
 import time
-from typing import Dict, Iterable, Optional
+from typing import Callable, Dict, Iterable, Optional
 
-from app.vector_store import delete_document_by_id, purge_expired_documents
+from app.vector_store import (
+    backfill_upload_timestamps,
+    delete_document_by_id,
+    purge_expired_documents,
+)
 
 logger = logging.getLogger("healthrag.storage")
 
@@ -50,6 +54,9 @@ def purge_expired(upload_dir: str, retention_days: int, now: Optional[float] = N
     if retention_days <= 0:
         return {"documents": 0, "files": 0}
     now = time.time() if now is None else now
+    backfilled = backfill_upload_timestamps(_legacy_timestamp_estimator(upload_dir, now))
+    if backfilled:
+        logger.info("Retention: timestamped %d chunk(s) indexed before upload times were recorded", backfilled)
     records = purge_expired_documents(retention_days, now=now)
     files = 0
     for r in records:
@@ -67,6 +74,30 @@ def purge_expired(upload_dir: str, retention_days: int, now: Optional[float] = N
     if records or files:
         logger.info("Retention purge removed %d upload(s) and %d file(s)", len(records), files)
     return {"documents": len(records), "files": files}
+
+
+def _legacy_timestamp_estimator(upload_dir: str, now: float) -> Callable[[Dict], int]:
+    """Estimate upload time for chunks indexed before it was recorded.
+
+    Uses the stored PDF's modification time when the file can be found, else
+    ``now``. ``now`` starts the retention clock today, so an upload is never
+    deleted earlier than its real age would allow.
+    """
+    cache: Dict[tuple, int] = {}
+
+    def estimate(meta: Dict) -> int:
+        key = (meta.get("session_id"), meta.get("document_id"), meta.get("document_name"))
+        if key not in cache:
+            ts = int(now)
+            if all(key):
+                try:
+                    ts = int(min(os.path.getmtime(upload_path(upload_dir, *key)), now))
+                except (OSError, TypeError, ValueError):
+                    pass
+            cache[key] = ts
+        return cache[key]
+
+    return estimate
 
 
 def _iter_files(directory: str) -> Iterable[str]:

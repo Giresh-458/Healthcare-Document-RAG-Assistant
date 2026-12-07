@@ -4,7 +4,7 @@ import os
 import re
 import time
 import uuid
-from typing import Dict, List, Optional
+from typing import Callable, Dict, List, Optional
 
 os.environ.setdefault("USE_TF", "0")
 os.environ.setdefault("TF_ENABLE_ONEDNN_OPTS", "0")
@@ -166,7 +166,7 @@ def purge_expired_documents(retention_days: int, now: Optional[float] = None) ->
 
     Returns the deleted (session_id, document_id, document_name) records so the
     caller can remove stored PDF files. Chunks indexed before ``uploaded_at``
-    existed carry no timestamp and are not touched here.
+    existed are only matched after ``backfill_upload_timestamps`` has run.
     """
     if retention_days <= 0:
         return []
@@ -188,6 +188,32 @@ def purge_expired_documents(retention_days: int, now: Optional[float] = None) ->
         {"session_id": s, "document_id": d, "document_name": n}
         for s, d, n in sorted(records)
     ]
+
+
+_BACKFILL_BATCH = 1000
+
+
+def backfill_upload_timestamps(timestamp_for: Callable[[Dict], int]) -> int:
+    """Give chunks indexed before ``uploaded_at`` existed a timestamp.
+
+    ``timestamp_for(metadata)`` returns the timestamp to store for a chunk.
+    Chroma cannot filter on a missing key, so this scans chunk metadata only
+    (never text or embeddings). Returns the number of chunks updated.
+    """
+    found = collection.get(include=["metadatas"])
+    ids, metadatas = [], []
+    for chunk_id, meta in zip(found.get("ids") or [], found.get("metadatas") or []):
+        meta = meta or {}
+        if "uploaded_at" in meta:
+            continue
+        ids.append(chunk_id)
+        metadatas.append({**meta, "uploaded_at": int(timestamp_for(meta))})
+    for start in range(0, len(ids), _BACKFILL_BATCH):
+        collection.update(
+            ids=ids[start:start + _BACKFILL_BATCH],
+            metadatas=metadatas[start:start + _BACKFILL_BATCH],
+        )
+    return len(ids)
 
 
 def list_document_records(session_id: str = "global") -> List[Dict]:

@@ -368,6 +368,10 @@ with tab1:
 
 with tab2:
     st.markdown("### View Indexed Documents")
+    # Set before st.rerun() by the delete button, shown once after the reload.
+    flash = st.session_state.pop("viewer_flash", None)
+    if flash:
+        st.success(flash)
     if records:
         viewer_options = {
             f"{r['document_name']} · {r.get('patient_label', 'unspecified')} · {r['document_id'][-8:]}": r
@@ -380,7 +384,7 @@ with tab2:
         if not str(selected_record["document_id"]).startswith("legacy:"):
             if st.button("🗑️ Delete this upload", help="Removes the PDF and its indexed text from this session."):
                 if delete_upload(UPLOAD_DIR, st.session_state.session_id, selected_record["document_id"]):
-                    st.success(f"Deleted {selected_doc}.")
+                    st.session_state["viewer_flash"] = f"Deleted {selected_doc}."
                     st.rerun()
                 else:
                     st.error("Document not found.")
