@@ -332,3 +332,17 @@ def test_upload_reports_configured_page_limit_without_indexing(tmp_path, monkeyp
     assert response.status_code == 422
     assert "PDF contains 16 pages" in response.json()["detail"]
     assert list(tmp_path.iterdir()) == []
+
+
+def test_documents_uses_same_session_truncation_as_upload(monkeypatch):
+    """/upload stores sessions truncated to 64 chars; /documents must look them up the same way."""
+    import app.main as main_module
+
+    monkeypatch.setattr(main_module, "APP_API_TOKEN", "")
+    seen = []
+    monkeypatch.setattr(main_module, "list_document_records", lambda session_id: seen.append(session_id) or [])
+    monkeypatch.setattr(main_module, "list_documents", lambda session_id: seen.append(session_id) or [])
+    long_session = "s" * 100
+    response = client.get("/documents", params={"session_id": long_session})
+    assert response.status_code == 200
+    assert seen and all(value == "s" * 64 for value in seen)

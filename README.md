@@ -56,14 +56,22 @@ HealthRAG is an experimental, grounded Retrieval-Augmented Generation (RAG) prot
 
 ## 2. Supported System 1 Providers & Verified API Contracts
 
-| Provider | Model Identity / Routing | Official Endpoint | Request / Response Details | Free Allowance (Verified Oct 2026) |
+| Provider | Model Identity / Routing | Official Endpoint | Request / Response Details | Free Allowance (checked 2026-12-06) |
 | :--- | :--- | :--- | :--- | :--- |
-| **Codiv / OpenJev** *(Recommended)* | `openjev-latest` | `https://api.codiv.ai/v1/systemone` | Sends `model: "openjev-latest"`. Response has root `answers`. *(OpenJev is open-source; not official Jev).* | **100M input tokens** free public experiment per account. Quota tracked on Codiv dashboard; returns HTTP 529 with Retry-After when at capacity. |
-| **JevModel** | Server-fixed (`typesafe/jev-1.13`) | `https://jevmodel.app/api/v1/systemone` | Model parameter is fixed on server and **omitted** from request. Requires `criteria: {"true": "...", "false": "..."}` for noul. Responses nested under `data.answers`. | **5 free successful runs/day** UTC after email verification. Independent service, not official TypeSafe API. |
-| **Laya Studio** | Automatic language routing (omits `model`) | `https://api.laya.studio/v1/systemone` | Omit `model` parameter to use automatic language routing. HealthRAG records the actual model checkpoint reported in the server response. | **5 trial runs** per new workspace. Swiss-hosted ModernBERT architecture. |
+| **Codiv / OpenJev** *(Recommended)* | `openjev-latest` (alias; Codiv currently serves it as `pplx-decider-v1.3`) | `https://api.codiv.ai/v1/systemone` | Sends `model: "openjev-latest"`. Response has root `answers`. OpenJev is independent and not affiliated with TypeSafe AI. | **5M tokens/day and 50M tokens/month** per account (free public experiment). HTTP 429 `quota_exceeded_error` when used up (not retried); HTTP 529 with Retry-After when at capacity. [Limits](https://codiv.ai/docs/guides/rate-limits) |
+| **JevModel** | Server-fixed (`typesafe/jev-1.13`) | `https://jevmodel.app/api/v1/systemone` | Model parameter is fixed on server and **omitted** from request. Requires `criteria: {"true": "...", "false": "..."}` for noul. Responses nested under `data.answers`. State and full request must each fit in **8,000 characters**; HealthRAG trims evidence to fit. No idempotency keys, so HealthRAG never resends a request that may have been processed. | **10,000 free tokens** after email verification. Independent service, not the official TypeSafe API. [API guide](https://jevmodel.app/guides/api) |
+| **Laya Studio** | Automatic language routing (omits `model`) | `https://api.laya.studio/v1/systemone` | Omit `model` parameter to use automatic language routing. HealthRAG records the actual model checkpoint reported in the server response. Laya reads **only the first 512 (English) / 1,024 (multilingual) tokens** of the state, so HealthRAG sends the question first and caps evidence at ~2,000 characters, flagging `evidence_truncated`. HTTP 402 means out of credits. | **6,000 free tokens** once per new workspace. [Errors & limits](https://laya.studio/docs/errors) |
 
 > [!NOTE]
-> Free allowances are verified as of October 2026 and are subject to provider terms. External free public experiment tiers do not offer SLA uptime guarantees or business associate agreements (BAA).
+> Free allowances were checked against each provider's own documentation on 2026-12-06 and are subject to provider terms. External free public experiment tiers do not offer SLA uptime guarantees or business associate agreements (BAA).
+
+### System 2 answer models
+
+| Provider | Default model (env override) | Status (checked 2026-12-06) |
+| :--- | :--- | :--- |
+| Groq | `openai/gpt-oss-120b` (`GROQ_CHAT_MODEL`) | Listed as a production model by Groq. |
+| Google Gemini | `gemini-3.8-flash` (`GEMINI_CHAT_MODEL`) | Stable, no announced shutdown date. Gemini 1.5 models (used by earlier versions of this app) are shut down. `temperature` is not sent (deprecated and ignored on Gemini 3.6+). |
+| OpenAI | `gpt-6-luna` (`OPENAI_CHAT_MODEL`) | OpenAI's listed replacement for `gpt-4o-mini`, which shuts down on 2027-01-14. `temperature` is not sent (OpenAI's GPT-6 guidance says to omit it). |
 
 ---
 
@@ -97,13 +105,13 @@ HealthRAG implements a strict conservative policy:
 - **Session IDs Are Not Authentication:** `session_id` is a client-supplied data-isolation label, not a verified user identity or authorization boundary. `APP_API_TOKEN` is only a shared API gate, not per-user authentication. Do not expose the backend publicly for multi-user or real-patient use without adding identity-based authentication and server-side session-to-user authorization.
 - **No Client-Side Leaks:** API keys never appear in frontend bundles, client assets, or Git.
 - **Request-Scoped Execution:** Keys are provided via the Streamlit sidebar per session and passed in the JSON request body. Keys are never saved to disk or database.
-- **Log Sanitization:** API keys and authorization headers are stripped from application logs and error traces.
-- **Data Minimization:** Only the specific query and retrieved chunk excerpts are sent to external decision providers; no full vector database exports or patient identifiers are transmitted.
+- **No Secrets or Health Text in Logs:** The application never logs request bodies, API keys, authorization headers, questions, or document text; error logs record exception types and tracebacks. Keep `LOG_LEVEL` at `INFO` or above in production, because third-party HTTP/LLM client libraries can log request payloads at `DEBUG`.
+- **Data Minimization:** Only the question and the retrieved chunk excerpts are sent to the System 1 provider. The System 2 prompt additionally contains chunk metadata (file name, page, report ID/date, and the user-supplied patient label) and recent chat turns. Chunk text is passed through best-effort regex PHI redaction (emails, US phone numbers, SSNs, labelled MRNs/DOBs) before indexing; this is **not** de-identification, so names and other identifiers in a document can still be transmitted.
 - **No HIPAA Compliance Claimed:** External free public tiers are not HIPAA-compliant. Use synthetic or de-identified data.
 
 ### Onboarding Steps
 1. In the Streamlit sidebar, click **❓ FAQ / Help** to open the built-in guide covering setup for all 6 supported models, free tiers, and troubleshooting.
-2. Under **System 2: Answer LLM**, select your preferred provider (e.g. **Groq** with `openai/gpt-oss-120b`, **Google Gemini** with `gemini-1.5-flash`, or **OpenAI** with `gpt-4o-mini`) and enter your API key.
+2. Under **System 2: Answer LLM**, select your preferred provider (**Groq** with `openai/gpt-oss-120b`, **Google Gemini** with `gemini-3.8-flash`, or **OpenAI** with `gpt-6-luna`, by default) and enter your API key.
 3. Under **System 1: Evidence Decision Gate**, select your provider (e.g. **Codiv / OpenJev**, **JevModel**, or **Laya Studio**).
 4. Paste your provider API key.
 5. Click **Test System 1 Connection** to send a non-sensitive probe request via `POST /system1/test`.
@@ -161,10 +169,10 @@ SMTP_USE_TLS=true
    and displays a green confirmation containing a unique reference ID (e.g. `HRAG-BUG-A1B2C3D4`).
 3. Automated regression tests (`tests/test_bug_report.py`) use mocked providers and never send real outbound emails.
 
-### Provider Quotas & Verified Limits
-- **Gmail SMTP (with App Password):** Up to 500 emails/day for free personal Google accounts.
-- **Brevo (formerly Sendinblue):** Free tier includes up to 300 emails/day.
-- **Resend Transactional API:** Free tier includes up to 100 emails/day (3,000 emails/month).
+### Provider Quotas (checked 2026-12-06; providers may change them)
+- **Gmail SMTP (with App Password):** About 500 messages/day for personal accounts. This figure comes from third-party SMTP documentation, not a Google page; treat it as approximate and check Google's current limits.
+- **Brevo (formerly Sendinblue):** Free plan includes 300 emails/day (Brevo help center).
+- **Resend Transactional API:** Free plan includes 100 emails/day and 3,000 emails/month (Resend docs).
 - **HealthRAG Rate Limits:** Enforces a 20-second cooldown between submissions and a maximum of 5 reports per session to protect against inbox flooding.
 
 ---
@@ -188,7 +196,7 @@ Executes real end-to-end RAG retrieval, real System 1 decision calls (OpenJev/Je
 ```bash
 python -m eval.evaluate_system1 --live
 ```
-*(Requires `SYSTEM1_API_KEY` and `GROQ_API_KEY` or `OPENAI_API_KEY`).*
+*(Requires `SYSTEM1_API_KEY` and `GROQ_API_KEY` or `OPENAI_API_KEY`; `SYSTEM1_DEFAULT_PROVIDER` selects `codiv`, `jevmodel` or `laya`. These variables are read only by the evaluation script, never by the app.)*
 
 ### Proxy Metric Definitions & Disclaimers
 
@@ -215,7 +223,7 @@ python -m eval.evaluate_system1 --live
 - **Backend:** FastAPI, Uvicorn, Pydantic v2, HTTPX
 - **Frontend:** Streamlit with custom CSS and live metrics telemetry
 - **System 1 Decision Models:** OpenJev (`openjev-latest`), TypeSafe Jev (`typesafe/jev-1.13`), Laya Studio (Automatic routing)
-- **System 2 LLM Orchestration:** LangChain, LangChain-Groq, LangChain-OpenAI, LangChain-Google-GenAI
+- **System 2 LLM Orchestration:** LangChain, LangChain-Groq, LangChain-OpenAI, LangChain-Google-GenAI (default models: `openai/gpt-oss-120b`, `gpt-6-luna`, `gemini-3.8-flash`)
 - **Search & Vector Storage:** ChromaDB (Local persistent), HuggingFace Embeddings (`sentence-transformers/all-MiniLM-L6-v2`), Rank-BM25
 - **Document Processing:** PyMuPDF, Tesseract OCR fallback
 
@@ -228,29 +236,30 @@ python -m eval.evaluate_system1 --live
 Scanned-PDF OCR requires the Tesseract system executable in addition to the Python package. On Ubuntu/Debian, install it with `sudo apt-get install tesseract-ocr`; on Windows, install Tesseract and set `TESSERACT_CMD` to its executable path if it is not on `PATH`. Streamlit Community Cloud can install the Ubuntu package from the repository's `packages.txt`.
 
 ```bash
-git clone https://github.com/Giresh-458/Healthcare-Document-RAG-Assitant.git
-cd Healthcare-Document-RAG-Assitant
+git clone https://github.com/Giresh-458/Healthcare-Document-RAG-Assistant.git
+cd Healthcare-Document-RAG-Assistant
 
-# Virtual environment
+# Virtual environment (Python 3.11, as used by CI and the Docker image)
 python -m venv venv
 venv\Scripts\activate    # Windows
 # source venv/bin/activate  # Linux/Mac
 
-# Install dependencies
+# Install pinned dependencies
 pip install -r requirements.txt
 ```
+On Linux, `pip install --extra-index-url https://download.pytorch.org/whl/cpu -r requirements.txt -c constraints.txt` installs exactly the package versions used by the Docker image and CI (`constraints.txt` pins every transitive dependency; it explains how to regenerate it).
 
 ### 2. Environment Configuration
 Copy `.env.example` to `.env`:
 ```bash
 cp .env.example .env
 ```
-Add your optional server-side keys (`GROQ_API_KEY`, `SYSTEM1_API_KEY`). Users can also enter keys in the Streamlit UI.
+Provider API keys are entered per session in the Streamlit sidebar; the app does not read server-side provider keys. `.env` holds deployment settings (`APP_API_TOKEN`, model overrides, limits, storage paths, bug-report email). `SYSTEM1_API_KEY`, `GROQ_API_KEY` and `OPENAI_API_KEY` are read only by `python -m eval.evaluate_system1 --live`.
 
 ### 3. Running Backend & Frontend
-Terminal 1 (FastAPI backend):
+Terminal 1 (FastAPI backend, local development):
 ```bash
-uvicorn app.main:app --host 0.0.0.0 --port 8000 --reload
+uvicorn app.main:app --host 127.0.0.1 --port 8000 --reload
 ```
 
 Terminal 2 (Streamlit UI):
@@ -258,13 +267,56 @@ Terminal 2 (Streamlit UI):
 streamlit run streamlit_app.py
 ```
 
+Or start both with `python run.py`. `streamlit_standalone.py` is a single-process variant that calls the RAG code directly, without the FastAPI backend.
+
+"Load Demo Report" indexes `sample_documents/hemoglobin-report-format.pdf`, a synthetic one-page lab report with fictional names (hemoglobin 14 g/dl, reference 13 - 17).
+
 ### 4. Running Regression Tests
 ```bash
+pip install -r requirements-test.txt
 python -m pytest
 ```
+CI (`.github/workflows/tests.yml`) also builds and health-checks the Docker image, and runs `pip-audit` against `constraints.txt`. The workflow file lists each ignored advisory and why it does not apply.
 
 ---
 
-## 9. Clinical & Regulatory Disclaimer
+## 9. Production Deployment
+
+### Docker (single container: API + UI)
+```bash
+docker build -t healthrag .
+docker run -d --name healthrag -p 8501:8501 \
+  -e APP_API_TOKEN="$(openssl rand -hex 32)" \
+  -v healthrag-data:/app/data \
+  healthrag
+```
+The image runs as a non-root user, installs CPU-only PyTorch, bakes in the `all-MiniLM-L6-v2` embedding model (no Hugging Face Hub calls at runtime), and defines a `HEALTHCHECK` covering both the API (`/health`) and Streamlit (`/_stcore/health`). Uploads, the Chroma index and metrics live in `/app/data`; mount a volume there. `.dockerignore` keeps `.env`, `venv/`, `.git/` and local data out of the image.
+
+The API binds to `127.0.0.1` inside the container (`BACKEND_HOST`), so only the Streamlit port is reachable. Set `BACKEND_HOST=0.0.0.0` and publish `BACKEND_PORT` only if another client must call the API directly, and then set `APP_API_TOKEN` and put HTTPS in front of it.
+
+### Checklist before exposing a deployment to other people
+- Set `APP_API_TOKEN` (the API logs a warning at startup when it is empty).
+- Terminate TLS in front of Streamlit (reverse proxy or platform TLS). API keys typed in the sidebar travel in request bodies.
+- Mount persistent storage for `/app/data`, and back it up if the index matters.
+- Keep `LOG_LEVEL=INFO` or higher.
+- Use synthetic or de-identified documents only (see Section 4).
+- Decide on `RETENTION_DAYS` (default `0` keeps uploads forever) and review the rate limits below.
+
+### Operational controls
+- **Rate limits.** `/ask`, `/upload` and `/system1/test` (and the same actions in `streamlit_standalone.py`) are limited per session and globally, in requests per minute: `RATE_LIMIT_ASK_PER_SESSION`/`RATE_LIMIT_ASK_GLOBAL` (10/120), `RATE_LIMIT_UPLOAD_PER_SESSION`/`RATE_LIMIT_UPLOAD_GLOBAL` (20/120), `RATE_LIMIT_SYSTEM1_TEST_PER_SESSION`/`RATE_LIMIT_SYSTEM1_TEST_GLOBAL` (5/30). A blocked API request gets HTTP 429 with `Retry-After`; `0` disables a limit. State is in memory per process, and session IDs are chosen by the client, so the global limits are what actually cap total provider spend.
+- **Deletion.** `DELETE /documents/{document_id}?session_id=...` removes one upload's indexed chunks and stored PDF, only within that session (404 otherwise). Both UIs have a "Delete this upload" button in the Document Viewer.
+- **Retention.** With `RETENTION_DAYS=N` (N > 0), uploads older than N days are deleted hourly by the API, and at most hourly by the standalone UI. Chunks indexed before this version carry no upload timestamp and are not purged automatically; their stored files are still removed by file age.
+- **Logs and tracing.** Every API response carries `X-Request-ID` (a safe incoming value is echoed, otherwise one is generated). One access-log line per request records method, path, status, duration and request ID, never query strings or bodies. `metrics_log.jsonl` stores timings and counts only, never question or answer text, and rotates at `METRICS_MAX_BYTES` (5 MB).
+
+### Known limitations (not solved by this repository)
+- **No per-user authentication or authorization.** `session_id` is an isolation label and `APP_API_TOKEN` is one shared secret. Multi-user or real-patient use needs identity-based auth and server-side session-to-user authorization.
+- **Single-node storage.** Chroma runs embedded (`PersistentClient`) with a local directory; run one replica per data volume.
+- **Do not run Chroma as a network server with this version.** chromadb 1.5.9 has open advisories (CVE-2026-45829, CVE-2026-45833, CVE-2026-45830, CVE-2026-45831; no fixed release as of 2026-12-06) in its HTTP server. This app embeds Chroma in-process and is not affected; switching to `chromadb.HttpClient` with a Chroma server would be.
+- **Rate limits are per process.** Several API replicas multiply the effective limits; enforce limits at a shared proxy in that case.
+- **System 1 provider contracts are third-party and can change.** They were re-checked on 2026-12-06; free tiers, limits and response shapes may change without notice.
+
+---
+
+## 10. Clinical & Regulatory Disclaimer
 
 HealthRAG is an experimental prototype for research and evaluation. It is **not** a certified medical device and is **not** intended for primary diagnosis, treatment planning, or acute clinical decision-making. Always consult a licensed physician or healthcare professional for clinical advice.

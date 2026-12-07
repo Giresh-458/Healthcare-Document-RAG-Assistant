@@ -7,24 +7,72 @@ from langchain_core.messages import AIMessage, HumanMessage, SystemMessage
 from app.hybrid_retriever import HybridRetriever, filter_patient_chunks
 from app.metrics import RagMetrics
 from app.query_router import QueryRouter
-from app.config import TOP_K
+from app.config import (
+    GEMINI_CHAT_MODEL,
+    GROQ_CHAT_MODEL,
+    LLM_TIMEOUT_SECONDS,
+    OPENAI_CHAT_MODEL,
+    TOP_K,
+)
 from app.schemas import MedicalAnswer
 from app.system1 import evaluate_evidence_sufficiency, DecisionResult, DEFAULT_SUFFICIENCY_THRESHOLD
 
+# Bounded client-side retries: a chat request must not hang a worker for minutes.
+LLM_MAX_RETRIES = 2
+
+_GEMINI_CHAT_CLASS = None
+
+
+def _gemini_chat_class():
+    """ChatGoogleGenerativeAI that never sends ``candidate_count``.
+
+    Google's Gemini API troubleshooting guide lists candidate count as
+    unsupported on Gemini 3 and 4, but langchain-google-genai 4.5.4 always sends
+    ``candidate_count = n`` (an int, so it cannot be set to None). Omitting the
+    field is the documented-safe request. This overrides a private method of the
+    pinned library version; tests/test_llm_clients.py guards it on upgrades.
+    """
+    global _GEMINI_CHAT_CLASS
+    if _GEMINI_CHAT_CLASS is None:
+        from langchain_google_genai import ChatGoogleGenerativeAI
+
+        class GeminiChat(ChatGoogleGenerativeAI):
+            def _build_base_generation_config(self, stop, **kwargs):
+                config = super()._build_base_generation_config(stop, **kwargs)
+                config.pop("candidate_count", None)
+                return config
+
+        _GEMINI_CHAT_CLASS = GeminiChat
+    return _GEMINI_CHAT_CLASS
+
 
 def get_llm(provider: str, api_key: str):
-    """Instantiate the selected provider model."""
+    """Instantiate the selected provider model.
+
+    Sampling: OpenAI's GPT-6 migration guide says to omit `temperature` on Chat
+    Completions, and Gemini 3.6+ deprecates and ignores it, so neither client is
+    given one (ChatGoogleGenerativeAI's 0.7 default is overridden with None).
+    Groq keeps temperature=0 for repeatable answers.
+    """
     if not api_key.strip():
         raise ValueError(f"API key for {provider} is required.")
     if provider == "groq":
         from langchain_groq import ChatGroq
-        return ChatGroq(api_key=api_key, model_name="openai/gpt-oss-120b", temperature=0)
+        return ChatGroq(
+            api_key=api_key, model=GROQ_CHAT_MODEL, temperature=0,
+            timeout=LLM_TIMEOUT_SECONDS, max_retries=LLM_MAX_RETRIES,
+        )
     if provider == "gemini":
-        from langchain_google_genai import ChatGoogleGenerativeAI
-        return ChatGoogleGenerativeAI(google_api_key=api_key, model="gemini-1.5-flash", temperature=0)
+        return _gemini_chat_class()(
+            api_key=api_key, model=GEMINI_CHAT_MODEL, temperature=None,
+            timeout=LLM_TIMEOUT_SECONDS, max_retries=LLM_MAX_RETRIES,
+        )
     if provider == "openai":
         from langchain_openai import ChatOpenAI
-        return ChatOpenAI(api_key=api_key, model_name="gpt-4o-mini", temperature=0)
+        return ChatOpenAI(
+            api_key=api_key, model=OPENAI_CHAT_MODEL,
+            timeout=LLM_TIMEOUT_SECONDS, max_retries=LLM_MAX_RETRIES,
+        )
     raise ValueError(f"Unsupported AI provider: {provider}")
 
 

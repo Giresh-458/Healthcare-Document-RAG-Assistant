@@ -1,6 +1,8 @@
 import re
 from langchain_core.messages import HumanMessage, SystemMessage
 
+from app.llm_errors import is_provider_auth_error
+
 class QueryRouter:
     """
     Acts as a 'Triage Nurse' for incoming questions. 
@@ -33,6 +35,10 @@ class QueryRouter:
             if first_match:
                 return first_match.group(1)
             return "FACTOID"
-        except Exception:
-            # Safe fallback if the LLM classification fails for any reason
+        except Exception as exc:
+            # A rejected key fails every later call too: stop now, before any
+            # retrieval or paid System 1 request is made.
+            if is_provider_auth_error(exc):
+                raise
+            # Safe fallback if the LLM classification fails for any other reason
             return "FACTOID"

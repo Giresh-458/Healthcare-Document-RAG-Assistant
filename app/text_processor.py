@@ -19,8 +19,11 @@ def clean_text(text: str) -> str:
 def _extract_page_metadata(text: str) -> Dict[str, str]:
     """Extract report ID and report date from page text if explicitly present."""
     meta = {"report_id": "", "report_date": ""}
+    # The keyword must be a whole word ("Reported on" is not a report ID) and the
+    # ID must contain a digit, so "Reg. no." or "REPORT - fictional" yield nothing.
     id_match = re.search(
-        r"(?i)\b(?:report\s*(?:id|no|number)?|reg(?:istration)?\.?\s*(?:no|num|number)?|accession\s*(?:no|num|number)?)\s*[:#-]?\s*([A-Za-z0-9_-]+)",
+        r"(?i)\b(?:report|reg(?:istration)?|accession)\b\.?\s*(?:(?:id|no|num|number)\b\.?\s*)?"
+        r"[:#-]?\s*([A-Za-z0-9_-]*\d[A-Za-z0-9_-]*)\b",
         text,
     )
     if id_match:

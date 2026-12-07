@@ -43,8 +43,8 @@ DEMO_CORPUS_CHUNKS = [
         "id": "chunk-1",
         "text": (
             "HAEMATOLOGY REPORT\n"
-            "PATIENT: Mr. Saubhik Bhaumik | AGE/SEX: 28 YRS / M | REG NO: 1015\n"
-            "REFERRED BY: Dr. Sachin Patil (MBBS) | DATE: 28/10/2024\n"
+            "PATIENT: Alex Sample (synthetic) | AGE/SEX: 28 YRS / M | REG NO: 1015\n"
+            "REFERRED BY: R. Example (MBBS) | DATE: 28/10/2024\n"
             "TEST: HEMOGLOBIN | VALUE: 14 | UNIT: g/dl | REFERENCE: 13 - 17\n"
             "Hemoglobin is the major protein of erythrocytes that transports oxygen from lungs to peripheral tissues."
         ),
@@ -72,7 +72,7 @@ DEMO_CORPUS_CHUNKS = [
             "LABORATORY NOTES & CLINICAL ESCALATION:\n"
             "The cyanmethemoglobin technique is the method of choice selected by ICSH.\n"
             "Hypertriglyceridemia and high white blood cell counts can cause false elevations of Hb.\n"
-            "Reported on: 28/10/2024 06:04 PM | Lab Incharge: Mr. Sachin Sharma | Pathologist: Dr. A. K. Asthana, MBBS, MD."
+            "Reported on: 28/10/2024 06:04 PM | Lab Incharge: Sam Placeholder | Pathologist: Dr. A. K. Fictus, MBBS, MD."
         ),
         "metadata": {"document_name": "hemoglobin-report.pdf", "page": 1, "document_id": "doc-demo-1"},
     },
@@ -154,7 +154,7 @@ BENCHMARK_CASES = [
         "category": "provider_failure_fallback",
         "question": "Who was the pathologist who signed the report?",
         "expected_answerable": True,
-        "ground_truth_contains": ["asthana"],
+        "ground_truth_contains": ["fictus"],
         "retrieved_chunk_ids": ["chunk-3"],
         "expanded_chunk_ids": ["chunk-1", "chunk-3"],
         "simulated_s1_prob": -1.0,
@@ -354,7 +354,7 @@ def run_simulation() -> Dict[str, Any]:
         elif "reference range" in q.lower():
             b_ans = "The reference range for hemoglobin in this report is 13 - 17 g/dl."
         elif "pathologist" in q.lower():
-            b_ans = "The report was signed by pathologist Dr. A. K. Asthana, MBBS, MD (Page 1)."
+            b_ans = "The report was signed by pathologist Dr. A. K. Fictus, MBBS, MD (Page 1)."
         elif "dangerous or abnormal" in q.lower():
             b_ans = "The hemoglobin level of 14 g/dl is within the normal reference range (13 - 17 g/dl) and is not abnormal."
         elif "potassium" in q.lower() or "troponin" in q.lower():

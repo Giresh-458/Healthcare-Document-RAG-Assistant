@@ -4,22 +4,63 @@ Session IDs are isolation labels, not authentication. Configure APP_API_TOKEN
 for a shared-token deployment gate and keep this service on a trusted network.
 """
 import hmac
+import logging
 import os
 import re
+import threading
+import time
 import uuid
+from contextlib import asynccontextmanager
 from typing import Dict, List, Literal, Optional
 
-from fastapi import Depends, FastAPI, File, Form, Header, HTTPException, UploadFile
+from fastapi import Depends, FastAPI, File, Form, Header, HTTPException, Request, UploadFile
 from fastapi.responses import FileResponse
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
 
+from app import config
+from app.config import METRICS_DIR, configure_logging
+from app.llm_errors import is_provider_auth_error
 from app.pdf_processor import process_pdf
+from app.rate_limit import limiter
+from app.storage import delete_upload, purge_expired, upload_path
 from app.text_processor import chunk_text
 from app.vector_store import add_documents, list_documents, list_document_records
 from app.rag import answer_question, _resolve_contextual_followup
 
-app = FastAPI(title="Healthcare Document RAG API")
+configure_logging()
+logger = logging.getLogger("healthrag.api")
+
+RETENTION_CHECK_INTERVAL_SEC = 3600
+
+
+def _retention_loop(stop: threading.Event) -> None:
+    """Apply RETENTION_DAYS at startup and then hourly until shutdown."""
+    while not stop.is_set():
+        try:
+            purge_expired(UPLOAD_DIR, config.RETENTION_DAYS)
+        except Exception:
+            logger.exception("Retention purge failed")
+        stop.wait(RETENTION_CHECK_INTERVAL_SEC)
+
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    stop = threading.Event()
+    worker = None
+    if config.RETENTION_DAYS > 0:
+        logger.info("Retention enabled: uploads older than %d day(s) are deleted", config.RETENTION_DAYS)
+        worker = threading.Thread(target=_retention_loop, args=(stop,), name="retention", daemon=True)
+        worker.start()
+    try:
+        yield
+    finally:
+        stop.set()
+        if worker is not None:
+            worker.join(timeout=5)
+
+
+app = FastAPI(title="Healthcare Document RAG API", lifespan=lifespan)
 _default_origins = "http://localhost:8501,http://127.0.0.1:8501"
 _allowed_origins = [
     origin.strip()
@@ -30,9 +71,39 @@ app.add_middleware(
     CORSMiddleware,
     allow_origins=_allowed_origins,
     allow_credentials=False,
-    allow_methods=["GET", "POST"],
-    allow_headers=["Content-Type", "Authorization", "X-App-Token"],
+    allow_methods=["GET", "POST", "DELETE"],
+    allow_headers=["Content-Type", "Authorization", "X-App-Token", "X-Request-ID"],
+    expose_headers=["X-Request-ID", "Retry-After"],
 )
+
+_REQUEST_ID_RE = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
+access_logger = logging.getLogger("healthrag.access")
+
+
+@app.middleware("http")
+async def request_id_and_access_log(request: Request, call_next):
+    """Tag each request with an ID and log method, path, status and duration.
+
+    Only the path is logged: query strings and bodies can carry session IDs,
+    questions and API keys.
+    """
+    incoming = request.headers.get("X-Request-ID", "")
+    request_id = incoming if _REQUEST_ID_RE.match(incoming) else uuid.uuid4().hex
+    request.state.request_id = request_id
+    start = time.perf_counter()
+    status = 500
+    try:
+        response = await call_next(request)
+        status = response.status_code
+        response.headers["X-Request-ID"] = request_id
+        return response
+    finally:
+        duration_ms = (time.perf_counter() - start) * 1000
+        level = logging.DEBUG if request.url.path == "/health" else logging.INFO
+        access_logger.log(
+            level, "%s %s -> %s in %.0f ms [request_id=%s]",
+            request.method, request.url.path, status, duration_ms, request_id,
+        )
 
 UPLOAD_DIR = os.getenv("UPLOAD_DIR", "data/uploads")
 MAX_UPLOAD_BYTES = int(os.getenv("MAX_UPLOAD_BYTES", str(5 * 1024 * 1024)))
@@ -41,7 +112,12 @@ APP_API_TOKEN = os.getenv("APP_API_TOKEN", "").strip()
 if MAX_UPLOAD_BYTES <= 0 or MAX_PDF_PAGES <= 0:
     raise RuntimeError("MAX_UPLOAD_BYTES and MAX_PDF_PAGES must be positive")
 os.makedirs(UPLOAD_DIR, exist_ok=True)
-os.makedirs("data/metrics", exist_ok=True)
+os.makedirs(METRICS_DIR, exist_ok=True)
+if not APP_API_TOKEN:
+    logger.warning(
+        "APP_API_TOKEN is not set: the API accepts unauthenticated requests. "
+        "Set it for any deployment reachable by others."
+    )
 
 
 def require_app_token(x_app_token: Optional[str] = Header(default=None)):
@@ -69,6 +145,18 @@ class AskRequest(BaseModel):
 class System1TestRequest(BaseModel):
     provider: Literal["codiv", "jevmodel", "laya"] = "codiv"
     api_key: str = Field(min_length=1, max_length=512)
+    session_id: str = Field(default="global", min_length=1, max_length=128)
+
+
+def _enforce_rate_limit(scope: str, session_key: str, per_session: int, global_limit: int) -> None:
+    """Raise HTTP 429 (with Retry-After) when a per-session or global limit is hit."""
+    retry_after = limiter.check_session_and_global(scope, session_key, per_session, global_limit)
+    if retry_after is not None:
+        raise HTTPException(
+            status_code=429,
+            detail=f"Too many {scope} requests. Please retry in {retry_after} seconds.",
+            headers={"Retry-After": str(retry_after)},
+        )
 
 
 def _safe_component(value: str, label: str) -> str:
@@ -89,6 +177,12 @@ def health_check():
 def test_system1_endpoint(req: System1TestRequest):
     """Probe connection to the selected System 1 provider with a non-sensitive sample."""
     from app.system1 import get_system1_adapter, System1AuthError, System1QuotaError, System1Error
+    _enforce_rate_limit(
+        "system1-test",
+        _safe_component(req.session_id, "session_id")[:64],
+        config.RATE_LIMIT_SYSTEM1_TEST_PER_SESSION,
+        config.RATE_LIMIT_SYSTEM1_TEST_GLOBAL,
+    )
     try:
         adapter = get_system1_adapter(req.provider, api_key=req.api_key)
         return adapter.test_connection()
@@ -100,6 +194,7 @@ def test_system1_endpoint(req: System1TestRequest):
         status = exc.status_code if exc.status_code and 400 <= exc.status_code < 600 else 502
         raise HTTPException(status_code=status, detail=str(exc))
     except Exception as exc:
+        logger.exception("Unexpected error testing System 1 provider %s", req.provider)
         raise HTTPException(status_code=500, detail=f"Unexpected error testing System 1 connection: {type(exc).__name__}")
 
 
@@ -112,6 +207,9 @@ async def upload_document(file: UploadFile = File(...), session_id: str = Form("
         raise HTTPException(status_code=400, detail="Patient label must be 128 characters or fewer")
     if not filename.lower().endswith(".pdf"):
         raise HTTPException(status_code=400, detail="Only PDF files are allowed")
+    _enforce_rate_limit(
+        "upload", safe_session, config.RATE_LIMIT_UPLOAD_PER_SESSION, config.RATE_LIMIT_UPLOAD_GLOBAL
+    )
     if file.size is not None and file.size > MAX_UPLOAD_BYTES:
         raise HTTPException(status_code=413, detail="PDF exceeds the configured upload limit")
 
@@ -155,6 +253,7 @@ async def upload_document(file: UploadFile = File(...), session_id: str = Form("
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc))
     except Exception:
+        logger.exception("Could not process uploaded PDF (document_id=%s)", document_id)
         raise HTTPException(status_code=422, detail="Could not process this PDF")
     finally:
         if os.path.exists(temp_path):
@@ -174,7 +273,7 @@ def get_document_pdf(document_id: str, session_id: str = "global"):
     if record is None or safe_id.startswith("legacy:"):
         raise HTTPException(status_code=404, detail="Document not found")
     filename = record["document_name"]
-    pdf_path = os.path.join(UPLOAD_DIR, f"{safe_session}_{safe_id}_{filename}")
+    pdf_path = upload_path(UPLOAD_DIR, safe_session, safe_id, filename)
     if not os.path.isfile(pdf_path):
         raise HTTPException(status_code=404, detail="PDF file is unavailable")
     return FileResponse(
@@ -204,6 +303,7 @@ def ask_question_endpoint(req: AskRequest):
             conversation_history = conversation_history[:-1]
     question = _resolve_contextual_followup(question, conversation_history)
     session_id = _safe_component(req.session_id, "session_id")[:64]
+    _enforce_rate_limit("ask", session_id, config.RATE_LIMIT_ASK_PER_SESSION, config.RATE_LIMIT_ASK_GLOBAL)
     if req.document_names is not None and len(req.document_names) > 100:
         raise HTTPException(status_code=400, detail="Too many document filters")
     if req.document_ids is not None and len(req.document_ids) > 500:
@@ -307,11 +407,47 @@ def ask_question_endpoint(req: AskRequest):
         )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
-    except Exception:
-        raise HTTPException(status_code=502, detail="Question could not be processed")
+    except Exception as exc:
+        if is_provider_auth_error(exc):
+            logger.warning("System 2 provider %s rejected the API key or access", req.provider)
+            raise HTTPException(
+                status_code=401,
+                detail=(
+                    f"The {req.provider} API rejected the System 2 API key or account access. "
+                    "Check the key, the account's model access and billing."
+                ),
+            )
+        # Log the exception type and traceback only; the request body holds
+        # API keys and health questions, so it is never logged.
+        logger.exception("Question could not be processed (provider=%s, error=%s)", req.provider, type(exc).__name__)
+        raise HTTPException(
+            status_code=502,
+            detail=(
+                "Question could not be processed. The selected System 2 provider may have rejected the "
+                f"request ({type(exc).__name__}); check the API key, model access and quota."
+            ),
+        )
 
 
 @app.get("/documents", dependencies=[Depends(require_app_token)])
 def get_documents(session_id: str = "global"):
-    safe_session = _safe_component(session_id, "session_id")
+    # Truncate exactly as /upload does, so long session IDs see their uploads.
+    safe_session = _safe_component(session_id, "session_id")[:64]
     return {"documents": list_documents(safe_session), "records": list_document_records(safe_session)}
+
+
+@app.delete("/documents/{document_id}", dependencies=[Depends(require_app_token)])
+def delete_document_endpoint(document_id: str, session_id: str = "global"):
+    """Delete one upload (indexed chunks and stored PDF) from this session only."""
+    safe_session = _safe_component(session_id, "session_id")[:64]
+    if document_id.startswith("legacy:"):
+        raise HTTPException(
+            status_code=400,
+            detail="Uploads indexed before document IDs existed cannot be deleted individually.",
+        )
+    safe_id = _safe_component(document_id, "document_id")
+    result = delete_upload(UPLOAD_DIR, safe_session, safe_id)
+    if result is None:
+        raise HTTPException(status_code=404, detail="Document not found")
+    logger.info("Deleted upload document_id=%s (%d file(s))", safe_id, result["files_removed"])
+    return {"message": "Document deleted", **result}

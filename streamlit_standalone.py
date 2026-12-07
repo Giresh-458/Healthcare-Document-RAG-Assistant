@@ -5,22 +5,49 @@ import html
 import base64
 
 # Import our backend logic directly instead of using requests!
-from app.pdf_processor import process_pdf
+from app import config
+from app.config import METRICS_DIR, RETENTION_DAYS, configure_logging
+from app.pdf_processor import PDF_MAGIC, process_pdf, sanitize_filename
+from app.rate_limit import limiter
+from app.storage import delete_upload, purge_expired, upload_path
 from app.text_processor import chunk_text
 from app.vector_store import add_documents, list_documents, list_document_records
 from app.rag import answer_question
-from app.system1 import get_system1_adapter, SYSTEM1_PROVIDERS
-from app.config import OCR_ENABLED
+from app.system1 import get_system1_adapter
 from app.faq_content import show_faq_dialog
 from app.bug_report import show_bug_report_dialog
+
+configure_logging()
+
+UPLOAD_DIR = os.getenv("UPLOAD_DIR", "data/uploads")
+MAX_UPLOAD_BYTES = int(os.getenv("MAX_UPLOAD_BYTES", str(5 * 1024 * 1024)))
+MAX_PDF_PAGES = int(os.getenv("MAX_PDF_PAGES", "15"))
 
 # ──────────────────────── SESSION ISOLATION ────────────────────────
 if "session_id" not in st.session_state:
     st.session_state.session_id = str(uuid.uuid4())
 
 # Ensure directories exist
-os.makedirs("data/uploads", exist_ok=True)
-os.makedirs("data/metrics", exist_ok=True)
+os.makedirs(UPLOAD_DIR, exist_ok=True)
+os.makedirs(METRICS_DIR, exist_ok=True)
+
+
+@st.cache_resource(ttl=3600)
+def _apply_retention_policy() -> dict:
+    """Run the RETENTION_DAYS purge at most once per hour per server process."""
+    return purge_expired(UPLOAD_DIR, RETENTION_DAYS)
+
+
+if RETENTION_DAYS > 0:
+    _apply_retention_policy()
+
+
+def _rate_limit_message(scope: str, per_session: int, global_limit: int):
+    """Same per-session and global limits as the API. Returns an error message or None."""
+    retry_after = limiter.check_session_and_global(scope, st.session_state.session_id, per_session, global_limit)
+    if retry_after is None:
+        return None
+    return f"Too many {scope} requests. Please retry in {retry_after} seconds."
 
 # ──────────────────────── PAGE CONFIG ────────────────────────
 st.set_page_config(
@@ -93,7 +120,7 @@ with st.sidebar:
     s1_options = {
         "Codiv / OpenJev (openjev-latest) [Recommended]": "codiv",
         "JevModel (typesafe/jev-1.13)": "jevmodel",
-        "Laya Studio (laya-latest)": "laya",
+        "Laya Studio (automatic routing)": "laya",
     }
     s1_label = st.selectbox("System 1 Provider", list(s1_options.keys()), index=0)
     system1_provider = s1_options[s1_label]
@@ -102,6 +129,10 @@ with st.sidebar:
     if st.button("Test System 1 Connection", use_container_width=True):
         if not system1_api_key.strip():
             st.error("Please enter a System 1 API key above.")
+        elif limit_msg := _rate_limit_message(
+            "system1 test", config.RATE_LIMIT_SYSTEM1_TEST_PER_SESSION, config.RATE_LIMIT_SYSTEM1_TEST_GLOBAL
+        ):
+            st.error(limit_msg)
         else:
             with st.spinner("Testing connection..."):
                 try:
@@ -129,13 +160,16 @@ with st.sidebar:
         type=["pdf"],
         accept_multiple_files=True,
         label_visibility="collapsed",
-        help="Select as many PDFs as you need. Each file must be 5MB or smaller."
+        help=f"Select as many PDFs as you need. Each file must be {MAX_UPLOAD_BYTES // (1024 * 1024)}MB or smaller."
     )
-    max_file_bytes = 5 * 1024 * 1024
+    max_file_bytes = MAX_UPLOAD_BYTES
     if uploaded_files:
         oversized = [file.name for file in uploaded_files if file.size > max_file_bytes]
         if oversized:
-            st.error("These files exceed the 5MB per-file limit: " + ", ".join(oversized))
+            st.error(
+                f"These files exceed the {MAX_UPLOAD_BYTES // (1024 * 1024)}MB per-file limit: "
+                + ", ".join(oversized)
+            )
         else:
             total_mb = sum(file.size for file in uploaded_files) / (1024 * 1024)
             st.caption(f"{len(uploaded_files)} PDF(s) selected · {total_mb:.1f} MB total")
@@ -148,27 +182,41 @@ with st.sidebar:
                         (index - 1) / len(uploaded_files),
                         text=f"Processing {index}/{len(uploaded_files)}: {uploaded_file.name}"
                     )
-                    safe_name = uploaded_file.name.replace(" ", "_")
-                    unique_name = f"{uuid.uuid4().hex[:8]}_{safe_name}"
-                    file_path = f"data/uploads/{st.session_state.session_id}_{unique_name}"
+                    display_name = uploaded_file.name
+                    file_path = None
                     try:
+                        limit_msg = _rate_limit_message(
+                            "upload", config.RATE_LIMIT_UPLOAD_PER_SESSION, config.RATE_LIMIT_UPLOAD_GLOBAL
+                        )
+                        if limit_msg:
+                            raise ValueError(limit_msg)
+                        # Never trust the client-supplied name as a path component.
+                        safe_name = sanitize_filename(uploaded_file.name)
+                        if not safe_name.lower().endswith(".pdf"):
+                            raise ValueError("Only PDF files are allowed.")
+                        data_bytes = uploaded_file.getvalue()
+                        if len(data_bytes) > MAX_UPLOAD_BYTES:
+                            raise ValueError("PDF exceeds the configured upload limit.")
+                        if not data_bytes.startswith(PDF_MAGIC):
+                            raise ValueError("File does not have a valid PDF header.")
+                        display_name = safe_name
+                        document_id = uuid.uuid4().hex
+                        file_path = upload_path(UPLOAD_DIR, st.session_state.session_id, document_id, safe_name)
                         with open(file_path, "wb") as f:
-                            f.write(uploaded_file.getvalue())
-                        pages = process_pdf(file_path, safe_name)
+                            f.write(data_bytes)
+                        # Raises ValueError if the PDF exceeds MAX_PDF_PAGES.
+                        pages = process_pdf(file_path, safe_name, max_pages=MAX_PDF_PAGES)
                         if not pages:
                             raise ValueError("No readable pages were extracted.")
-                        if len(pages) > 15:
-                            st.warning(
-                                f"{safe_name} has {len(pages)} pages; only the first 15 will be processed."
-                            )
-                            pages = pages[:15]
                         chunks = chunk_text(pages)
                         if not chunks:
                             raise ValueError("No text chunks could be created from this PDF.")
-                        add_documents(chunks, st.session_state.session_id)
+                        add_documents(chunks, st.session_state.session_id, document_id=document_id)
                         succeeded.append(safe_name)
                     except Exception as exc:
-                        failed.append(f"{safe_name}: {type(exc).__name__}: {exc}")
+                        if file_path and os.path.exists(file_path):
+                            os.remove(file_path)
+                        failed.append(f"{display_name}: {type(exc).__name__}: {exc}")
                     progress.progress(
                         index / len(uploaded_files),
                         text=f"Processed {index}/{len(uploaded_files)} files"
@@ -226,9 +274,12 @@ def render_assistant_extras(structured_data, route, metrics, sources):
         s1_retried = s1_dec.get("retry_performed", False)
         border_col = "#10b981" if s1_status == "SUFFICIENT" else ("#f59e0b" if s1_status == "INSUFFICIENT" else "#ef4444")
         retry_msg = " [Bounded Retry Used]" if s1_retried else ""
+        if s1_dec.get("evidence_truncated"):
+            retry_msg += " [Gate saw truncated evidence: provider input limit]"
         st.markdown(
             f'<div style="background:#f8fafc; border-left:4px solid {border_col}; padding:8px 12px; margin:6px 0; font-size:0.82rem;">'
-            f'<strong>⚡ System 1 Gate:</strong> {s1_status} ({s1_model} · {s1_prob*100:.1f}% sufficiency · {s1_lat:.2f}s{retry_msg})</div>',
+            f'<strong>⚡ System 1 Gate:</strong> {html.escape(str(s1_status))} ({html.escape(str(s1_model))} · '
+            f'{s1_prob*100:.1f}% sufficiency · {s1_lat:.2f}s{retry_msg})</div>',
             unsafe_allow_html=True
         )
 
@@ -273,6 +324,10 @@ with tab1:
                     st.warning("⚠️ No documents are selected. Please select at least one PDF in Chat Context before asking a question.")
                 elif not api_key:
                     st.error("⚠️ Please provide an API key in the sidebar configuration to proceed.")
+                elif limit_msg := _rate_limit_message(
+                    "ask", config.RATE_LIMIT_ASK_PER_SESSION, config.RATE_LIMIT_ASK_GLOBAL
+                ):
+                    st.error(f"⚠️ {limit_msg}")
                 else:
                     with st.spinner("Routing query, retrieving context, generating response..."):
                         recent_history = [
@@ -313,27 +368,34 @@ with tab1:
 
 with tab2:
     st.markdown("### View Indexed Documents")
-    if docs:
-        selected_doc = st.selectbox("Select a document to view", docs)
-        file_path_demo = os.path.join("sample_documents", selected_doc)
+    if records:
+        viewer_options = {
+            f"{r['document_name']} · {r.get('patient_label', 'unspecified')} · {r['document_id'][-8:]}": r
+            for r in records
+        }
+        selected_record = viewer_options[st.selectbox("Select an upload to view", list(viewer_options.keys()))]
+        # basename(): names indexed by older versions were not sanitized.
+        selected_doc = os.path.basename(str(selected_record["document_name"]).replace("\\", "/"))
+
+        if not str(selected_record["document_id"]).startswith("legacy:"):
+            if st.button("🗑️ Delete this upload", help="Removes the PDF and its indexed text from this session."):
+                if delete_upload(UPLOAD_DIR, st.session_state.session_id, selected_record["document_id"]):
+                    st.success(f"Deleted {selected_doc}.")
+                    st.rerun()
+                else:
+                    st.error("Document not found.")
 
         found_path = None
-        if os.path.exists(file_path_demo):
-            found_path = file_path_demo
-        else:
-            uploads_dir = os.path.join("data", "uploads")
-            session_prefix = f"{st.session_state.session_id}_"
-            filename_suffix = f"_{selected_doc}"
-            if os.path.isdir(uploads_dir):
-                matching_paths = [
-                    os.path.join(uploads_dir, entry)
-                    for entry in os.listdir(uploads_dir)
-                    if entry.startswith(session_prefix)
-                    and entry.endswith(filename_suffix)
-                    and os.path.isfile(os.path.join(uploads_dir, entry))
-                ]
-                if matching_paths:
-                    found_path = max(matching_paths, key=os.path.getmtime)
+        # Uploads are stored under their unique document ID, so duplicate
+        # filenames always resolve to the selected upload.
+        stored_path = upload_path(
+            UPLOAD_DIR, st.session_state.session_id, selected_record["document_id"], selected_doc
+        )
+        demo_path = os.path.join("sample_documents", selected_doc)
+        if os.path.isfile(stored_path):
+            found_path = stored_path
+        elif os.path.isfile(demo_path):
+            found_path = demo_path
 
         if found_path:
             with open(found_path, "rb") as f:

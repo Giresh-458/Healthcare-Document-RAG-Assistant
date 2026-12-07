@@ -1,10 +1,27 @@
 """Extract text from PDF pages with optional OCR fallback."""
+import os
+import re
 from typing import Dict, List
 
 import pymupdf as fitz
 
 from app.config import OCR_ENABLED
 from app.ocr import extract_text_from_image
+
+PDF_MAGIC = b"%PDF-"
+
+
+def sanitize_filename(value: str, max_length: int = 128) -> str:
+    """Return a filesystem-safe basename; raise ValueError if nothing usable remains.
+
+    Directory components are dropped and every character outside
+    [A-Za-z0-9_.-] is replaced, so the result cannot traverse paths.
+    """
+    base = os.path.basename((value or "").replace("\\", "/"))
+    safe = re.sub(r"[^a-zA-Z0-9_.-]", "_", base)[:max_length]
+    if not safe or safe in {".", ".."}:
+        raise ValueError("Invalid filename")
+    return safe
 
 
 def process_pdf(

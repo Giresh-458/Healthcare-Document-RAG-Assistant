@@ -6,8 +6,9 @@ import uuid
 import html
 from dotenv import load_dotenv
 
-from app.faq_content import show_faq_dialog, render_faq_panel
+from app.faq_content import show_faq_dialog
 from app.bug_report import show_bug_report_dialog
+from app.system1 import SYSTEM1_PROVIDERS
 
 load_dotenv()
 
@@ -217,33 +218,21 @@ with st.sidebar:
     s1_provider_options = {
         "Codiv / OpenJev (openjev-latest) [Recommended]": "codiv",
         "JevModel (typesafe/jev-1.13)": "jevmodel",
-        "Laya Studio (laya-latest)": "laya",
+        "Laya Studio (automatic routing)": "laya",
     }
     s1_label = st.selectbox("System 1 Provider", list(s1_provider_options.keys()), index=0)
     system1_provider = s1_provider_options[s1_label]
 
-    if system1_provider == "codiv":
-        st.info(
-            "**Provider:** Codiv.ai\n\n"
-            "**Model:** `openjev-latest`\n\n"
-            "**Free Allowance:** Public experiment with 100M free input tokens per account (verified Oct 2026). "
-            "Quota tracked on Codiv dashboard. Returns HTTP 529 when at capacity.\n\n"
-            "*Note: OpenJev is an open-source model served via Jev-compatible API, not official Jev.*"
-        )
-    elif system1_provider == "jevmodel":
-        st.info(
-            "**Provider:** JevModel (`jevmodel.app`)\n\n"
-            "**Model:** `typesafe/jev-1.13`\n\n"
-            "**Free Allowance:** 5 successful free API runs per UTC day after email verification (verified Oct 2026), subject to capacity.\n\n"
-            "*Note: JevModel is an independent service, not official TypeSafe API.*"
-        )
-    elif system1_provider == "laya":
-        st.info(
-            "**Provider:** Laya Studio (`laya.studio`)\n\n"
-            "**Model:** `laya-latest`\n\n"
-            "**Free Allowance:** Limited trial of 5 free runs per new workspace (verified Oct 2026). "
-            "Swiss-hosted ModernBERT architecture with Jev wire compatibility."
-        )
+    _s1_meta = SYSTEM1_PROVIDERS[system1_provider]
+    _s1_model_label = (
+        "automatic routing (no `model` sent)" if system1_provider == "laya" else f"`{_s1_meta['model']}`"
+    )
+    st.info(
+        f"**Provider:** {_s1_meta['name']}\n\n"
+        f"**Model:** {_s1_model_label}\n\n"
+        f"**Free Allowance:** {_s1_meta['free_tier_terms']}\n\n"
+        f"*{_s1_meta['description']}*"
+    )
 
     system1_api_key = st.text_input("System 1 API Key", type="password", placeholder="Paste System 1 key...")
 
@@ -256,6 +245,7 @@ with st.sidebar:
                     probe_payload = {
                         "provider": system1_provider,
                         "api_key": system1_api_key.strip(),
+                        "session_id": st.session_state.session_id,
                     }
                     probe_res = requests.post(
                         f"{API_URL}/system1/test",
@@ -452,11 +442,17 @@ def render_assistant_extras(structured_data, route, metrics, sources):
             badge_fg = "#92400e"
         else:
             border_color = "#ef4444"
-            status_text = f"DECISION GATE ERROR ({s1_err or 'Provider Error'})"
+            # error_message can quote a provider's error body: escape before rendering as HTML.
+            status_text = f"DECISION GATE ERROR ({html.escape(str(s1_err or 'Provider Error'))})"
             badge_bg = "#fef2f2"
             badge_fg = "#991b1b"
 
         retry_html = ' <span style="background:#e0e7ff; color:#3730a3; padding:2px 8px; border-radius:12px; font-size:0.72rem; font-weight:600;">Bounded Retry Triggered</span>' if s1_retried else ""
+        if s1_dec.get("evidence_truncated"):
+            retry_html += (
+                ' <span style="background:#fef3c7; color:#92400e; padding:2px 8px; border-radius:12px; '
+                'font-size:0.72rem; font-weight:600;">Gate saw truncated evidence (provider input limit)</span>'
+            )
 
         st.markdown(
             f'<div style="background:{badge_bg}; border-left:4px solid {border_color}; padding:8px 14px; border-radius:8px; margin:8px 0; font-size:0.83rem; color:{badge_fg};">'
@@ -571,7 +567,9 @@ with tab1:
                             "conversation_history": recent_history,
                         }
                         try:
-                            res = requests.post(f"{API_URL}/ask", json=payload, headers=_api_headers(), timeout=60)
+                            # One question can involve a routing call, up to two System 1
+                            # gate calls (each with a bounded retry) and the answer LLM.
+                            res = requests.post(f"{API_URL}/ask", json=payload, headers=_api_headers(), timeout=150)
                             if res.status_code == 200:
                                 data = res.json()
                                 answer = data.get("answer", "")
@@ -608,6 +606,23 @@ with tab2:
                 viewer_options = {f"{r['document_name']} · {r.get('patient_label', 'unspecified')} · {r['document_id'][-8:]}": r for r in doc_records}
                 selected_doc_label = st.selectbox("Select an upload to view", list(viewer_options.keys()))
                 selected_doc = viewer_options[selected_doc_label]
+
+                if not str(selected_doc["document_id"]).startswith("legacy:"):
+                    if st.button("🗑️ Delete this upload", help="Removes the PDF and its indexed text from this session."):
+                        try:
+                            del_res = requests.delete(
+                                f"{API_URL}/documents/{selected_doc['document_id']}",
+                                params={"session_id": st.session_state.session_id},
+                                headers=_api_headers(),
+                                timeout=30,
+                            )
+                            if del_res.status_code == 200:
+                                st.success(f"Deleted {selected_doc['document_name']}.")
+                                st.rerun()
+                            else:
+                                st.error(f"Could not delete (HTTP {del_res.status_code}): {del_res.text}")
+                        except requests.RequestException:
+                            st.error("Could not reach the backend to delete the document.")
 
                 try:
                     pdf_res = requests.get(

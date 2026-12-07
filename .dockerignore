@@ -1,0 +1,22 @@
+# Secrets and local configuration must never be baked into an image.
+.env
+.env.*
+!.env.example
+.streamlit/secrets.toml
+
+# Local environments, caches and VCS metadata
+.git
+.github
+venv/
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+
+# Runtime data (mount a volume at /app/data instead)
+data/uploads/*
+data/chroma/*
+data/metrics/*
+
+# Not needed at runtime
+tests/

@@ -47,14 +47,36 @@ def test_system2_models_exact_configuration():
     s2_ids = {p["id"] for p in s2_providers}
     assert s2_ids == {"groq", "gemini", "openai"}
 
+    from app.config import GEMINI_CHAT_MODEL, GROQ_CHAT_MODEL, OPENAI_CHAT_MODEL
+
+    # The FAQ must describe exactly the models the app instantiates.
     groq_entry = next(p for p in s2_providers if p["id"] == "groq")
-    assert groq_entry["model"] == "openai/gpt-oss-120b"
+    assert groq_entry["model"] == GROQ_CHAT_MODEL
 
     gemini_entry = next(p for p in s2_providers if p["id"] == "gemini")
-    assert gemini_entry["model"] == "gemini-1.5-flash"
+    assert gemini_entry["model"] == GEMINI_CHAT_MODEL
 
     openai_entry = next(p for p in s2_providers if p["id"] == "openai")
-    assert openai_entry["model"] == "gpt-4o-mini"
+    assert openai_entry["model"] == OPENAI_CHAT_MODEL
+
+
+def test_default_system2_models_are_not_retired(monkeypatch):
+    """Defaults must not point at models the providers have shut down or scheduled for shutdown."""
+    import importlib
+    import app.config as config_module
+
+    for name in ("GROQ_CHAT_MODEL", "GEMINI_CHAT_MODEL", "OPENAI_CHAT_MODEL"):
+        monkeypatch.delenv(name, raising=False)
+    # load_dotenv() must not re-inject values from a developer's local .env.
+    monkeypatch.setattr("dotenv.load_dotenv", lambda *args, **kwargs: False)
+    config = importlib.reload(config_module)
+    try:
+        assert config.GROQ_CHAT_MODEL == "openai/gpt-oss-120b"
+        assert config.GEMINI_CHAT_MODEL == "gemini-3.8-flash"   # Gemini 1.5 is shut down
+        assert config.OPENAI_CHAT_MODEL == "gpt-6-luna"         # gpt-4o-mini shuts down 2027-01-14
+    finally:
+        monkeypatch.undo()
+        importlib.reload(config_module)
 
 
 def test_all_12_troubleshooting_questions_present():
@@ -84,20 +106,26 @@ def test_free_allowance_explanations():
     s1_dict = {p["id"]: p for p in SUPPORTED_PROVIDERS["system1"]}
     s2_dict = {p["id"]: p for p in SUPPORTED_PROVIDERS["system2"]}
 
-    # Codiv: 100M input tokens public experiment
-    assert "100 million" in s1_dict["codiv"]["free_allowance"] or "100M" in s1_dict["codiv"]["free_allowance"]
+    # Codiv docs (checked 2026-12-06): 5M tokens/day and 50M tokens/month; 529 at capacity
+    assert "5M tokens per day" in s1_dict["codiv"]["free_allowance"]
+    assert "50M tokens per month" in s1_dict["codiv"]["free_allowance"]
     assert "529" in s1_dict["codiv"]["free_allowance"]
 
-    # JevModel: 5 free runs/day
-    assert "5" in s1_dict["jevmodel"]["free_allowance"]
-    assert "UTC" in s1_dict["jevmodel"]["free_allowance"]
+    # JevModel docs: 10,000 free tokens after email verification
+    assert "10,000 free tokens" in s1_dict["jevmodel"]["free_allowance"]
+    assert "email verification" in s1_dict["jevmodel"]["free_allowance"]
 
-    # Laya: 5 free runs
-    assert "5" in s1_dict["laya"]["free_allowance"]
+    # Laya Studio pricing: 6k free tokens per new workspace
+    assert "6,000 free tokens" in s1_dict["laya"]["free_allowance"]
 
-    # Groq: free tier
+    # Superseded claims must not reappear
+    all_text = " ".join(p["free_allowance"] for p in SUPPORTED_PROVIDERS["system1"])
+    for stale in ("100M", "100 million", "5 free", "5 successful", "5 trial", "Oct 2026"):
+        assert stale not in all_text, stale
+
+    # Groq: free plan with published rate limits
     assert "Free" in s2_dict["groq"]["free_allowance"]
-    assert "credit card" in s2_dict["groq"]["free_allowance"]
+    assert "30 requests/min" in s2_dict["groq"]["free_allowance"]
 
     # OpenAI: ChatGPT subscription note
     assert "ChatGPT Plus" in s2_dict["openai"]["free_allowance"] or "ChatGPT subscription" in s2_dict["openai"]["free_allowance"]

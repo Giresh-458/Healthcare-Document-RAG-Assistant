@@ -77,3 +77,23 @@ def test_process_pdf_rejects_non_positive_page_limit(tmp_path, max_pages):
 
     with pytest.raises(ValueError, match="max_pages must be positive"):
         pdf_processor.process_pdf(str(path), "empty.pdf", max_pages=max_pages)
+
+
+@pytest.mark.parametrize(
+    "raw, expected",
+    [
+        ("report.pdf", "report.pdf"),
+        ("my report (1).pdf", "my_report__1_.pdf"),
+        ("../../etc/passwd.pdf", "passwd.pdf"),
+        ("..\..\windows\evil.pdf", "evil.pdf"),
+        ("/abs/path/lab.pdf", "lab.pdf"),
+    ],
+)
+def test_sanitize_filename_strips_paths_and_unsafe_characters(raw, expected):
+    assert pdf_processor.sanitize_filename(raw) == expected
+
+
+@pytest.mark.parametrize("raw", ["", ".", "..", "../", "dir/.."])
+def test_sanitize_filename_rejects_unusable_names(raw):
+    with pytest.raises(ValueError):
+        pdf_processor.sanitize_filename(raw)

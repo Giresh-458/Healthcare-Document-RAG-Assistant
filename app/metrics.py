@@ -5,10 +5,17 @@ context-precision metrics. Use a labelled evaluation set and human review for
 quality claims; never interpret these values as clinical safety measures.
 """
 import json
+import logging
 import os
 import re
+import threading
 import time
 from typing import Dict, List
+
+from app.config import METRICS_DIR, METRICS_MAX_BYTES
+
+logger = logging.getLogger("healthrag.metrics")
+_LOG_LOCK = threading.Lock()
 
 
 class RagMetrics:
@@ -50,7 +57,19 @@ class RagMetrics:
             "answer_context_token_overlap_heuristic": RagMetrics.calculate_faithfulness(answer, chunks),
             "retrieved_chunks": len(chunks),
         }
-        os.makedirs("data/metrics", exist_ok=True)
-        with open("data/metrics/metrics_log.jsonl", "a", encoding="utf-8") as f:
-            f.write(json.dumps(metrics) + "\n")
+        # Only numeric diagnostics are persisted: never the question, answer,
+        # or document text, which may contain health information.
+        try:
+            os.makedirs(METRICS_DIR, exist_ok=True)
+            path = os.path.join(METRICS_DIR, "metrics_log.jsonl")
+            with _LOG_LOCK:
+                # Size-based rotation keeps one previous file: disk use stays
+                # below about 2 x METRICS_MAX_BYTES.
+                if os.path.exists(path) and os.path.getsize(path) >= METRICS_MAX_BYTES:
+                    os.replace(path, path + ".1")
+                with open(path, "a", encoding="utf-8") as f:
+                    f.write(json.dumps(metrics) + "\n")
+        except OSError:
+            # Diagnostics must never fail a user request (e.g. read-only disk).
+            logger.warning("Could not append to metrics log in %s", METRICS_DIR, exc_info=True)
         return metrics

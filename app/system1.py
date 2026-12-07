@@ -3,14 +3,17 @@
 Integrates fast, typed non-autoregressive decision models to act as an
 evidence-sufficiency decision gate before invoking the System 2 LLM.
 
-Supported Providers:
-1. Codiv / OpenJev: Open-source System 1 model served via Jev-compatible wire format.
-   Endpoint: https://api.codiv.ai/v1/systemone | Model: openjev-latest
+Supported Providers (contracts re-checked against each provider's public docs on
+2026-12-06; see SYSTEM1_PROVIDERS for the source URLs):
+1. Codiv / OpenJev: inference for open System One models behind the OpenJev
+   server, using TypeSafe Jev's wire format.
+   Endpoint: https://api.codiv.ai/v1/systemone | Model: openjev-latest (alias)
 2. JevModel: Independent hosted service for TypeSafe Jev.
    Endpoint: https://jevmodel.app/api/v1/systemone | Fixed server-side model | Requires criteria for noul
-   Responses nested under data.answers.
-3. Laya Studio: Swiss-hosted ModernBERT-based decision API.
+   Responses nested under data.answers. State and full request: 8,000 characters each.
+3. Laya Studio: hosted inference for the open-source Laya decision model.
    Endpoint: https://api.laya.studio/v1/systemone | Automatic language routing (omits model param)
+   Reads only the first 512 (English) / 1,024 (multilingual) tokens of state per question.
    Extracts actual model returned by server.
 
 Security & Endpoint Protection:
@@ -20,8 +23,8 @@ Security & Endpoint Protection:
 """
 from __future__ import annotations
 
+import json
 import logging
-import re
 import time
 from dataclasses import dataclass
 from typing import Any, Dict, List, Literal, Optional, Tuple
@@ -63,28 +66,53 @@ def validate_endpoint(endpoint: str, allowlist: Optional[set] = None) -> str:
 # PROVIDER METADATA & CONSTANTS
 # ─────────────────────────────────────────────────────────────────────────────
 
+PROVIDER_TERMS_VERIFIED_AT = "2026-12-06"
+
 SYSTEM1_PROVIDERS = {
     "codiv": {
         "name": "Codiv / OpenJev",
         "model": "openjev-latest",
         "default_endpoint": "https://api.codiv.ai/v1/systemone",
         "docs_url": "https://codiv.ai/docs/quickstart",
-        "description": "Hosted OpenJev open-source System 1 model (Jev-compatible). Recommended for free testing.",
-        "free_tier_terms": (
-            "Free public experiment: 100 million input tokens per account (verified Oct 2026). "
-            "Tracked via Codiv dashboard. Returns HTTP 529 with Retry-After when at capacity."
+        "limits_url": "https://codiv.ai/docs/guides/rate-limits",
+        "description": (
+            "Codiv hosts open System One models behind the OpenJev server, using Jev's wire format. "
+            "OpenJev is independent and not affiliated with TypeSafe AI. Recommended for free testing."
         ),
+        "free_tier_terms": (
+            "Free public experiment: 5M tokens per day and 50M tokens per month per account "
+            f"(Codiv docs, checked {PROVIDER_TERMS_VERIFIED_AT}). No SLA. Returns HTTP 429 when the "
+            "allowance is used up and HTTP 529 with Retry-After when at capacity."
+        ),
+        # Codiv's context window is 32,768 tokens; a smaller state keeps the
+        # shared GPU fast (Codiv documents ~0.5 req/s for 8,000-token states).
+        "max_state_chars": 8000,
+        "max_request_chars": None,
+        "retry_after_send": True,
         "is_openjev": True,
     },
     "jevmodel": {
         "name": "JevModel",
         "model": "typesafe/jev-1.13",
         "default_endpoint": "https://jevmodel.app/api/v1/systemone",
-        "docs_url": "https://jevmodel.app/jev-api",
-        "description": "Independent hosted API serving the TypeSafe Jev model. Fixed model on server. Note: Independent service, not official TypeSafe API.",
-        "free_tier_terms": (
-            "5 successful free API runs per UTC day after email verification, subject to service capacity (verified Oct 2026)."
+        "docs_url": "https://jevmodel.app/guides/api",
+        "limits_url": "https://jevmodel.app/guides/api",
+        "description": (
+            "Independent hosted API serving the TypeSafe Jev model through OpenRouter. Fixed model on server. "
+            "Not the official TypeSafe API and not affiliated with TypeSafe AI."
         ),
+        "free_tier_terms": (
+            "10,000 free tokens after email verification, shared by the API and Playground "
+            f"(JevModel docs, checked {PROVIDER_TERMS_VERIFIED_AT}). Each successful run deducts the "
+            "model-reported input tokens; failed runs are refunded."
+        ),
+        # JevModel: "The serialized state and the validated full request must
+        # each fit within 8,000 characters."
+        "max_state_chars": 7000,
+        "max_request_chars": 8000,
+        # JevModel has no idempotency keys: a request whose response was lost
+        # may already have been charged, so never resend it automatically.
+        "retry_after_send": False,
         "is_openjev": False,
     },
     "laya": {
@@ -92,10 +120,21 @@ SYSTEM1_PROVIDERS = {
         "model": "automatic",
         "default_endpoint": "https://api.laya.studio/v1/systemone",
         "docs_url": "https://laya.studio/docs/api",
-        "description": "Swiss-hosted ModernBERT-based System 1 decision model with automatic language routing (Jev wire-compatible).",
-        "free_tier_terms": (
-            "Limited trial: 5 free runs per new workspace (verified Oct 2026). Not a permanent high-volume free tier."
+        "limits_url": "https://laya.studio/docs/errors",
+        "description": (
+            "Hosted inference for the open-source Laya decision model (Jev wire-compatible) with automatic "
+            "language routing. Laya Studio states requests are answered on GPUs in Switzerland and not stored. "
+            "It reads only the first 512 (English) or 1,024 (multilingual) tokens of the state."
         ),
+        "free_tier_terms": (
+            "6,000 free tokens (credits) once per new workspace, then paid credits "
+            f"(Laya Studio pricing, checked {PROVIDER_TERMS_VERIFIED_AT}). Failed requests are not billed."
+        ),
+        # Laya reads only the first 512 tokens of state for English. ~2,000
+        # characters is an approximation of that budget, not an exact count.
+        "max_state_chars": 2000,
+        "max_request_chars": None,
+        "retry_after_send": True,
         "is_openjev": False,
     },
 }
@@ -107,6 +146,16 @@ DECISION_INSTRUCTIONS = (
     "Based only on the supplied retrieved evidence, is there sufficient "
     "relevant information to answer the user's question accurately?"
 )
+
+# Provider error codes meaning the allowance/credits are exhausted. These must
+# not be retried before the allowance resets (per Codiv, JevModel and Laya docs).
+_NON_RETRYABLE_QUOTA_CODES = {
+    "quota_exceeded_error",   # Codiv /v1/systemone
+    "insufficient_quota",     # Codiv /v1/decisions and chat completions
+    "INSUFFICIENT_TOKENS",    # JevModel
+    "GLOBAL_DAILY_LIMIT",     # JevModel site capacity for the day
+    "insufficient_credits",   # Laya Studio (HTTP 402)
+}
 
 # Standard criteria required by JevModel for noul decision primitives
 NOUL_CRITERIA_TRUE = (
@@ -183,6 +232,7 @@ class DecisionResult:
     retry_performed: bool = False
     raw_answer: Optional[Dict[str, Any]] = None
     allowance_note: Optional[str] = None
+    evidence_truncated: bool = False
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -196,6 +246,7 @@ class DecisionResult:
             "error_message": self.error_message,
             "retry_performed": self.retry_performed,
             "allowance_note": self.allowance_note,
+            "evidence_truncated": self.evidence_truncated,
         }
 
 
@@ -229,8 +280,29 @@ class BaseSystem1Adapter:
     def free_tier_terms(self) -> str:
         raise NotImplementedError
 
+    @property
+    def max_state_chars(self) -> int:
+        return int(SYSTEM1_PROVIDERS[self.provider_id]["max_state_chars"])
+
+    @property
+    def max_request_chars(self) -> Optional[int]:
+        return SYSTEM1_PROVIDERS[self.provider_id]["max_request_chars"]
+
+    @property
+    def retry_after_send(self) -> bool:
+        """Whether a request may be resent after it possibly reached the provider."""
+        return bool(SYSTEM1_PROVIDERS[self.provider_id]["retry_after_send"])
+
     def build_payload(self, state: str) -> Dict[str, Any]:
         raise NotImplementedError
+
+    def serialized_request_chars(self, state: str) -> int:
+        """Conservative character count of the JSON request body for ``state``.
+
+        ``ensure_ascii=True`` escapes non-ASCII characters, so this never
+        undercounts the body actually sent.
+        """
+        return len(json.dumps(self.build_payload(state), ensure_ascii=True))
 
     def parse_response(self, raw_json: Dict[str, Any]) -> Tuple[float, str, Dict[str, Any]]:
         """Parse raw response JSON into (probability, model_name, raw_answer_dict)."""
@@ -248,86 +320,147 @@ class BaseSystem1Adapter:
             "User-Agent": "HealthRAG-System1/1.0",
         }
 
+    @staticmethod
+    def _error_detail(response: Any) -> Tuple[str, str]:
+        """Return (error_code, message) from a provider error body.
+
+        Documented shapes:
+        - Codiv (Jev-compatible): {"detail": {"error_type": ..., "message": ...}} or {"detail": "..."}
+        - JevModel: {"code": -1, "message": "ERROR_NAME"}
+        - Laya Studio: {"error": {"code": ..., "message": ...}}
+        """
+        try:
+            body = response.json()
+        except Exception:
+            body = None
+        if not isinstance(body, dict):
+            text = response.text if isinstance(getattr(response, "text", None), str) else ""
+            return "", text[:200]
+
+        code, message = "", ""
+        detail = body.get("detail")
+        if isinstance(detail, dict):
+            code = str(detail.get("error_type") or "")
+            message = str(detail.get("message") or "")
+        elif isinstance(detail, str):
+            message = detail
+        error = body.get("error")
+        if isinstance(error, dict):
+            code = code or str(error.get("code") or error.get("type") or "")
+            message = message or str(error.get("message") or "")
+        if not code and body.get("code") not in (None, 0) and isinstance(body.get("message"), str):
+            code = body["message"]
+            message = message or body["message"]
+        return code, message[:200]
+
+    @staticmethod
+    def _retry_after_seconds(response: Any, default: float, cap: float = 3.0) -> float:
+        raw = response.headers.get("Retry-After") or response.headers.get("retry-after")
+        if raw and str(raw).strip().isdigit():
+            return min(float(str(raw).strip()), cap)
+        return min(default, cap)
+
     def _execute_http_request(self, payload: Dict[str, Any], max_retries: int = 1) -> Tuple[Dict[str, Any], float]:
-        """Execute HTTP POST with bounded exponential backoff and Retry-After handling."""
+        """Execute HTTP POST with bounded backoff, honoring provider retry guidance.
+
+        Retries only conditions the providers document as retryable (rate
+        limiting, capacity, transient 5xx, and connection failures). Exhausted
+        quotas and insufficient credits are never retried.
+        """
         headers = self._build_headers()
         start_time = time.time()
-        last_exception: Optional[Exception] = None
 
         for attempt in range(max_retries + 1):
+            can_retry = attempt < max_retries
             try:
                 with httpx.Client(timeout=self.timeout) as client:
                     response = client.post(self.endpoint, headers=headers, json=payload)
-
-                if response.status_code == 200:
-                    try:
-                        data = response.json()
-                    except Exception as json_err:
-                        raise System1ValidationError(
-                            f"Provider {self.display_name} returned non-JSON response: {json_err}",
-                            provider=self.provider_id,
-                            status_code=200,
-                        )
-                    elapsed = time.time() - start_time
-                    return data, elapsed
-
-                if response.status_code in (401, 403):
-                    raise System1AuthError(
-                        f"Authentication failed for {self.display_name} (HTTP {response.status_code}). "
-                        "Please verify that your API key is active and correct.",
-                        provider=self.provider_id,
-                        status_code=response.status_code,
-                    )
-
-                if response.status_code in (429, 529):
-                    retry_after_header = response.headers.get("Retry-After")
-                    wait_sec = 1.0
-                    if retry_after_header and retry_after_header.isdigit():
-                        wait_sec = min(float(retry_after_header), 3.0)
-
-                    if attempt < max_retries:
-                        time.sleep(wait_sec)
-                        continue
-
-                    detail = "Service is at capacity (HTTP 529)" if response.status_code == 529 else "Rate limit reached (HTTP 429)"
-                    raise System1QuotaError(
-                        f"{self.display_name} {detail}. Free allowance may be exhausted or service is overloaded.",
-                        provider=self.provider_id,
-                        status_code=response.status_code,
-                    )
-
-                if 500 <= response.status_code < 600:
-                    if attempt < max_retries:
-                        time.sleep(0.5 * (2 ** attempt))
-                        continue
-                    raise System1Error(
-                        f"Provider {self.display_name} service error (HTTP {response.status_code}).",
-                        provider=self.provider_id,
-                        status_code=response.status_code,
-                    )
-
-                # Other 4xx
-                error_body = response.text[:200]
-                raise System1Error(
-                    f"Provider {self.display_name} request rejected (HTTP {response.status_code}): {error_body}",
-                    provider=self.provider_id,
-                    status_code=response.status_code,
-                )
-
-            except (httpx.TimeoutException, httpx.NetworkError, httpx.ConnectError) as net_err:
-                last_exception = net_err
-                if attempt < max_retries:
+            except (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout) as net_err:
+                # The request never reached the provider, so a retry cannot double-charge.
+                if can_retry:
                     time.sleep(0.5 * (2 ** attempt))
                     continue
                 raise System1ConnectionError(
                     f"Could not connect to {self.display_name} at {self.endpoint}: {type(net_err).__name__}",
                     provider=self.provider_id,
                 )
+            except httpx.TransportError as net_err:
+                # The request may have been processed (e.g. read timeout).
+                if can_retry and self.retry_after_send:
+                    time.sleep(0.5 * (2 ** attempt))
+                    continue
+                raise System1ConnectionError(
+                    f"Could not connect to or get a response from {self.display_name} at {self.endpoint}: "
+                    f"{type(net_err).__name__}",
+                    provider=self.provider_id,
+                )
 
-        raise System1Error(
-            f"Failed to communicate with {self.display_name}: {last_exception}",
-            provider=self.provider_id,
-        )
+            status = response.status_code
+            if status == 200:
+                try:
+                    data = response.json()
+                except Exception as json_err:
+                    raise System1ValidationError(
+                        f"Provider {self.display_name} returned non-JSON response: {type(json_err).__name__}",
+                        provider=self.provider_id,
+                        status_code=200,
+                    )
+                return data, time.time() - start_time
+
+            code, message = self._error_detail(response)
+            suffix = f" [{code}]" if code else ""
+
+            if status == 401:
+                raise System1AuthError(
+                    f"Authentication failed for {self.display_name} (HTTP 401){suffix}. "
+                    "Please verify that your API key is active and correct.",
+                    provider=self.provider_id,
+                    status_code=status,
+                )
+            if status == 403:
+                raise System1AuthError(
+                    f"Authentication failed for {self.display_name} (HTTP 403){suffix}: access denied. "
+                    "The key may be missing or revoked, the account email may be unverified, "
+                    "or the account or model may be disabled.",
+                    provider=self.provider_id,
+                    status_code=status,
+                )
+            if status == 402 or code in _NON_RETRYABLE_QUOTA_CODES:
+                raise System1QuotaError(
+                    f"{self.display_name} allowance or credits are used up (HTTP {status}){suffix}. "
+                    "Wait for the allowance to reset, add credits, or switch providers.",
+                    provider=self.provider_id,
+                    status_code=status,
+                )
+            if status in (429, 529):
+                if can_retry:
+                    time.sleep(self._retry_after_seconds(response, default=1.0))
+                    continue
+                detail = "Service is at capacity (HTTP 529)" if status == 529 else "Rate limit reached (HTTP 429)"
+                raise System1QuotaError(
+                    f"{self.display_name} {detail}{suffix}. Free allowance may be exhausted or service is overloaded.",
+                    provider=self.provider_id,
+                    status_code=status,
+                )
+            if 500 <= status < 600:
+                if can_retry and (status in (502, 503, 504) or self.retry_after_send):
+                    time.sleep(self._retry_after_seconds(response, default=0.5 * (2 ** attempt)))
+                    continue
+                raise System1Error(
+                    f"Provider {self.display_name} service error (HTTP {status}){suffix}.",
+                    provider=self.provider_id,
+                    status_code=status,
+                )
+
+            # Other 4xx: the request itself was rejected; retrying cannot help.
+            raise System1Error(
+                f"Provider {self.display_name} request rejected (HTTP {status}){suffix}: {message}",
+                provider=self.provider_id,
+                status_code=status,
+            )
+
+        # Reached only when max_retries < 0 (no attempt made).
+        raise System1Error(f"Failed to communicate with {self.display_name}.", provider=self.provider_id)
 
     def evaluate_state(self, state: str, max_retries: int = 1) -> Tuple[float, float, str, Dict[str, Any]]:
         """Evaluate a state string against the sufficiency proposition.
@@ -363,7 +496,7 @@ class BaseSystem1Adapter:
             "latency_ms": round(latency * 1000, 1),
             "sample_decision_probability": round(prob, 4),
             "free_tier_terms": self.free_tier_terms,
-            "verified_at": "2026-10-28",
+            "verified_at": PROVIDER_TERMS_VERIFIED_AT,
         }
 
 
@@ -464,6 +597,13 @@ class JevModelAdapter(BaseSystem1Adapter):
     def parse_response(self, raw_json: Dict[str, Any]) -> Tuple[float, str, Dict[str, Any]]:
         if not isinstance(raw_json, dict):
             raise System1ValidationError(f"Expected JSON object, got {type(raw_json).__name__}", provider=self.provider_id)
+
+        # JevModel docs: "Check both HTTP status and code." Success is code 0.
+        if raw_json.get("code") not in (None, 0):
+            raise System1ValidationError(
+                f"JevModel reported an error (code {raw_json.get('code')}): {str(raw_json.get('message', ''))[:200]}",
+                provider=self.provider_id,
+            )
 
         # Official JevModel response envelope nests payload under 'data'
         data_block = raw_json.get("data")
@@ -590,12 +730,68 @@ def format_evidence_state(question: str, chunks: List[Dict[str, Any]], max_chars
 
     evidence_text = "\n\n".join(formatted_chunks)
     if len(evidence_text) > max_chars:
-        evidence_text = evidence_text[:max_chars] + "\n[Evidence truncated to safe size]"
+        evidence_text = evidence_text[:max_chars] + _TRUNCATION_MARKER
 
     return (
         f"User Health Question:\n{question.strip()}\n\n"
         f"Retrieved Document Evidence:\n{evidence_text}"
     )
+
+
+_TRUNCATION_MARKER = "\n[Evidence truncated to safe size]"
+
+
+def build_bounded_state(
+    question: str,
+    chunks: List[Dict[str, Any]],
+    max_total_chars: int,
+) -> Tuple[str, bool]:
+    """Build a state that fits ``max_total_chars`` (question + evidence).
+
+    The question comes first and is capped at a third of the budget, so that
+    providers which read only the start of the state (Laya) always see it.
+    Passages keep their retrieval order, so the best-ranked evidence survives
+    truncation. Returns (state, truncated).
+    """
+    question = (question or "").strip()
+    question_budget = max(200, max_total_chars // 3)
+    question_truncated = len(question) > question_budget
+    if question_truncated:
+        question = question[:question_budget] + " [question truncated]"
+
+    overhead = len("User Health Question:\n\n\nRetrieved Document Evidence:\n") + len(question)
+    evidence_budget = max(0, max_total_chars - overhead - len(_TRUNCATION_MARKER))
+    full_evidence = format_evidence_state("", chunks, max_chars=10**9).split(
+        "Retrieved Document Evidence:\n", 1
+    )[1]
+    state = format_evidence_state(question, chunks, max_chars=evidence_budget)
+    evidence_truncated = len(full_evidence) > evidence_budget
+    return state, (question_truncated or evidence_truncated)
+
+
+def _fit_state_to_provider(
+    adapter: BaseSystem1Adapter,
+    question: str,
+    chunks: List[Dict[str, Any]],
+) -> Tuple[str, bool]:
+    """Fit the state to the provider's documented state and request limits."""
+    budget = adapter.max_state_chars
+    state, truncated = build_bounded_state(question, chunks, budget)
+    limit = adapter.max_request_chars
+    if limit:
+        # Shrink until the whole serialized request is within the hard limit
+        # (JSON escaping makes the body longer than the raw state).
+        while adapter.serialized_request_chars(state) > limit and budget > 400:
+            overflow = adapter.serialized_request_chars(state) - limit
+            budget = max(400, budget - overflow - 50)
+            state, _ = build_bounded_state(question, chunks, budget)
+            truncated = True
+        if adapter.serialized_request_chars(state) > limit:
+            raise System1ValidationError(
+                f"Could not fit the request within {adapter.display_name}'s {limit}-character limit.",
+                provider=adapter.provider_id,
+            )
+    return state, truncated
 
 
 def evaluate_evidence_sufficiency(
@@ -636,7 +832,7 @@ def evaluate_evidence_sufficiency(
 
     try:
         adapter = get_system1_adapter(prov_key, api_key=api_key, endpoint=endpoint)
-        state = format_evidence_state(question, chunks)
+        state, evidence_truncated = _fit_state_to_provider(adapter, question, chunks)
         prob, latency, actual_model, raw_json = adapter.evaluate_state(state, max_retries=max_retries)
 
         is_sufficient = prob >= threshold
@@ -655,6 +851,7 @@ def evaluate_evidence_sufficiency(
             status=status,
             raw_answer=answers_dict.get(DECISION_QUESTION_KEY) if isinstance(answers_dict, dict) else None,
             allowance_note=adapter.free_tier_terms,
+            evidence_truncated=evidence_truncated,
         )
 
     except System1SecurityError as sec_err:

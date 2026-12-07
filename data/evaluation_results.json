@@ -214,7 +214,7 @@
       "category": "provider_failure_fallback",
       "question": "Who was the pathologist who signed the report?",
       "expected_answerable": true,
-      "baseline_answer": "The report was signed by pathologist Dr. A. K. Asthana, MBBS, MD (Page 1).",
+      "baseline_answer": "The report was signed by pathologist Dr. A. K. Fictus, MBBS, MD (Page 1).",
       "baseline_latency": 0.465,
       "baseline_proxy_faithfulness": 0.6429,
       "baseline_proxy_correctness": true,

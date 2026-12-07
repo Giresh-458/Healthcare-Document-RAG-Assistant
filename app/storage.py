@@ -1,0 +1,78 @@
+"""Stored-PDF paths and deletion, shared by the API and the standalone UI."""
+import logging
+import os
+import time
+from typing import Dict, Iterable, Optional
+
+from app.vector_store import delete_document_by_id, purge_expired_documents
+
+logger = logging.getLogger("healthrag.storage")
+
+
+def upload_path(upload_dir: str, session_id: str, document_id: str, filename: str) -> str:
+    """Path of a stored upload. All three components must already be sanitized."""
+    return os.path.join(upload_dir, f"{session_id}_{document_id}_{os.path.basename(filename)}")
+
+
+def _remove_file(path: str) -> bool:
+    try:
+        os.remove(path)
+        return True
+    except FileNotFoundError:
+        return False
+    except OSError:
+        logger.warning("Could not delete stored upload %s", os.path.basename(path), exc_info=True)
+        return False
+
+
+def delete_upload(upload_dir: str, session_id: str, document_id: str) -> Optional[Dict]:
+    """Delete one upload's indexed chunks and stored PDF. None if it does not exist."""
+    records = delete_document_by_id(session_id, document_id)
+    if not records:
+        return None
+    files_removed = sum(
+        _remove_file(upload_path(upload_dir, session_id, document_id, r["document_name"]))
+        for r in records
+    )
+    return {
+        "document_id": document_id,
+        "document_names": [r["document_name"] for r in records],
+        "files_removed": files_removed,
+    }
+
+
+def purge_expired(upload_dir: str, retention_days: int, now: Optional[float] = None) -> Dict[str, int]:
+    """Apply the retention policy: delete expired chunks and stored PDFs.
+
+    Stored files older than the cutoff are removed even when they have no
+    timestamped chunks (for example uploads indexed by older versions).
+    """
+    if retention_days <= 0:
+        return {"documents": 0, "files": 0}
+    now = time.time() if now is None else now
+    records = purge_expired_documents(retention_days, now=now)
+    files = 0
+    for r in records:
+        if r["session_id"] and r["document_id"] and r["document_name"]:
+            files += _remove_file(upload_path(upload_dir, r["session_id"], r["document_id"], r["document_name"]))
+
+    cutoff = now - retention_days * 86400
+    if os.path.isdir(upload_dir):
+        for entry in _iter_files(upload_dir):
+            try:
+                if os.path.getmtime(entry) < cutoff:
+                    files += _remove_file(entry)
+            except OSError:
+                continue
+    if records or files:
+        logger.info("Retention purge removed %d upload(s) and %d file(s)", len(records), files)
+    return {"documents": len(records), "files": files}
+
+
+def _iter_files(directory: str) -> Iterable[str]:
+    for name in os.listdir(directory):
+        if name.startswith("."):
+            continue  # keep .gitkeep and similar markers
+        path = os.path.join(directory, name)
+        if os.path.isfile(path):
+            yield path

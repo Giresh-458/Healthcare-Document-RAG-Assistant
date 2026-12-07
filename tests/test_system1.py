@@ -315,3 +315,171 @@ def test_test_connection_probe(monkeypatch):
     assert probe["status"] == "ok"
     assert probe["model"] == "openjev-latest"
     assert probe["sample_decision_probability"] == 0.98
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# 7. PROVIDER INPUT LIMITS (documented by each provider, checked 2026-12-06)
+# ─────────────────────────────────────────────────────────────────────────────
+
+import json as _json
+
+from app.system1 import build_bounded_state
+
+
+def _response(status_code, body=None, headers=None):
+    resp = MagicMock(spec=httpx.Response)
+    resp.status_code = status_code
+    resp.headers = headers or {}
+    resp.json.return_value = body if body is not None else {}
+    resp.text = _json.dumps(body) if body is not None else ""
+    return resp
+
+
+def _capture_posts(monkeypatch, responses):
+    """Patch httpx.Client.post to return `responses` in order and record payloads."""
+    sent = []
+    queue = list(responses)
+
+    def fake_post(self, url, headers=None, json=None):
+        sent.append(json)
+        item = queue.pop(0) if len(queue) > 1 else queue[0]
+        if isinstance(item, Exception):
+            raise item
+        return item
+
+    monkeypatch.setattr(httpx.Client, "post", fake_post)
+    monkeypatch.setattr("app.system1.time.sleep", lambda seconds: None)
+    return sent
+
+
+def _big_chunks(count=12, size=1500):
+    return [
+        {"text": f"Passage {i}: " + ("Hemoglobin 13.2 g/dL. " * (size // 22)), "metadata": {"document_name": "lab.pdf", "page": i}}
+        for i in range(count)
+    ]
+
+
+_OK_NOUL = {"model": "m", "answers": {"is_sufficient": {"type": "noul", "noul": 0.9}}}
+
+
+def test_jevmodel_request_fits_documented_8000_character_limit(monkeypatch):
+    """JevModel: state and full request must each fit within 8,000 characters."""
+    sent = _capture_posts(monkeypatch, [_response(200, {"code": 0, "data": _OK_NOUL})])
+    long_question = "What is the hemoglobin value in this report? " * 90  # ~4,000 chars (API max)
+    res = evaluate_evidence_sufficiency(long_question, _big_chunks(), provider="jevmodel", api_key="k")
+
+    assert res.status == "SUFFICIENT"
+    assert res.evidence_truncated is True
+    payload = sent[0]
+    assert len(payload["state"]) <= 8000
+    assert len(_json.dumps(payload, ensure_ascii=True)) <= 8000
+
+
+def test_laya_state_is_capped_and_question_comes_first(monkeypatch):
+    """Laya reads only the first 512 tokens per question, so the question must lead."""
+    sent = _capture_posts(monkeypatch, [_response(200, _OK_NOUL)])
+    res = evaluate_evidence_sufficiency("What is the hemoglobin?", _big_chunks(), provider="laya", api_key="k")
+
+    state = sent[0]["state"]
+    assert state.startswith("User Health Question:\nWhat is the hemoglobin?")
+    assert len(state) <= SYSTEM1_PROVIDERS["laya"]["max_state_chars"]
+    assert res.evidence_truncated is True
+    assert res.to_dict()["evidence_truncated"] is True
+
+
+def test_small_evidence_is_not_marked_truncated(monkeypatch):
+    sent = _capture_posts(monkeypatch, [_response(200, _OK_NOUL)])
+    chunks = [{"text": "Hemoglobin: 14 g/dL", "metadata": {"document_name": "lab.pdf", "page": 1}}]
+    res = evaluate_evidence_sufficiency("Hb level?", chunks, provider="codiv", api_key="k")
+    assert res.evidence_truncated is False
+    assert "Hemoglobin: 14 g/dL" in sent[0]["state"]
+
+
+def test_build_bounded_state_never_exceeds_budget():
+    for budget in (400, 800, 2000, 7000):
+        for question in ("Hb?", "Q" * 5000):
+            state, truncated = build_bounded_state(question, _big_chunks(), budget)
+            assert len(state) <= budget, (budget, len(question), len(state))
+            assert truncated is True
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# 8. PROVIDER ERROR SEMANTICS AND RETRY POLICY
+# ─────────────────────────────────────────────────────────────────────────────
+
+def test_codiv_quota_exceeded_is_not_retried(monkeypatch):
+    """Codiv: do not retry quota_exceeded_error before the allowance resets."""
+    body = {"detail": {"error_type": "quota_exceeded_error", "message": "Daily allowance used up."}}
+    sent = _capture_posts(monkeypatch, [_response(429, body, {"retry-after": "3600"})])
+    with pytest.raises(System1QuotaError, match="allowance or credits are used up"):
+        CodivAdapter(api_key="k").evaluate_state("s", max_retries=1)
+    assert len(sent) == 1
+
+
+def test_jevmodel_insufficient_tokens_is_not_retried(monkeypatch):
+    sent = _capture_posts(monkeypatch, [_response(429, {"code": -1, "message": "INSUFFICIENT_TOKENS"})])
+    with pytest.raises(System1QuotaError, match="INSUFFICIENT_TOKENS"):
+        JevModelAdapter(api_key="k").evaluate_state("s", max_retries=1)
+    assert len(sent) == 1
+
+
+def test_laya_402_insufficient_credits_maps_to_quota_error(monkeypatch):
+    body = {"error": {"code": "insufficient_credits", "message": "Not enough credits."}}
+    sent = _capture_posts(monkeypatch, [_response(402, body)])
+    with pytest.raises(System1QuotaError):
+        LayaAdapter(api_key="k").evaluate_state("s", max_retries=1)
+    assert len(sent) == 1
+
+
+def test_rate_limit_429_is_retried_then_succeeds(monkeypatch):
+    sent = _capture_posts(monkeypatch, [_response(429, {"detail": {"error_type": "rate_limit_error"}}), _response(200, _OK_NOUL)])
+    prob, _, _, _ = CodivAdapter(api_key="k").evaluate_state("s", max_retries=1)
+    assert prob == 0.9
+    assert len(sent) == 2
+
+
+def test_jevmodel_read_timeout_is_not_resent(monkeypatch):
+    """JevModel has no idempotency keys: a request that may have run must not be resent."""
+    sent = _capture_posts(monkeypatch, [httpx.ReadTimeout("read timed out")])
+    with pytest.raises(System1ConnectionError):
+        JevModelAdapter(api_key="k").evaluate_state("s", max_retries=1)
+    assert len(sent) == 1
+
+
+def test_connect_error_is_retried_even_for_jevmodel(monkeypatch):
+    """A connection that never opened cannot have been charged, so one retry is safe."""
+    sent = _capture_posts(monkeypatch, [httpx.ConnectError("refused"), _response(200, {"code": 0, "data": _OK_NOUL})])
+    prob, _, _, _ = JevModelAdapter(api_key="k").evaluate_state("s", max_retries=1)
+    assert prob == 0.9
+    assert len(sent) == 2
+
+
+def test_codiv_read_timeout_is_retried(monkeypatch):
+    sent = _capture_posts(monkeypatch, [httpx.ReadTimeout("read timed out"), _response(200, _OK_NOUL)])
+    prob, _, _, _ = CodivAdapter(api_key="k").evaluate_state("s", max_retries=1)
+    assert prob == 0.9
+    assert len(sent) == 2
+
+
+def test_jevmodel_nonzero_code_is_rejected():
+    """JevModel docs: check both HTTP status and the envelope's code."""
+    with pytest.raises(System1ValidationError, match="code -1"):
+        JevModelAdapter(api_key="k").parse_response({"code": -1, "message": "ERROR_NAME"})
+
+
+def test_http_403_explains_possible_causes(monkeypatch):
+    body = {"detail": {"error_type": "permission_error", "message": "Email not verified."}}
+    _capture_posts(monkeypatch, [_response(403, body)])
+    with pytest.raises(System1AuthError, match="unverified"):
+        CodivAdapter(api_key="k").evaluate_state("s", max_retries=0)
+
+
+def test_error_messages_never_contain_the_api_key(monkeypatch):
+    secret = "sk-codiv-super-secret-value"
+    _capture_posts(monkeypatch, [_response(401, {"detail": {"error_type": "authentication_error"}})])
+    res = evaluate_evidence_sufficiency(
+        "Hb?", [{"text": "Hb 14", "metadata": {}}], provider="codiv", api_key=secret
+    )
+    assert res.status == "ERROR"
+    assert secret not in (res.error_message or "")
+    assert secret not in _json.dumps(res.to_dict())

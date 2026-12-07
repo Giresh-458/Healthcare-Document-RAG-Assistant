@@ -2,6 +2,7 @@
 import hashlib
 import os
 import re
+import time
 import uuid
 from typing import Dict, List, Optional
 
@@ -10,7 +11,10 @@ os.environ.setdefault("TF_ENABLE_ONEDNN_OPTS", "0")
 
 import chromadb
 
-chroma_client = chromadb.PersistentClient(path="./data/chroma")
+from app.config import CHROMA_DIR
+
+os.makedirs(CHROMA_DIR, exist_ok=True)
+chroma_client = chromadb.PersistentClient(path=CHROMA_DIR)
 collection = chroma_client.get_or_create_collection(name="healthcare_documents")
 _embeddings_instance = None
 
@@ -88,6 +92,7 @@ def add_documents(
         effective_patient_label = "mixed"
     else:
         effective_patient_label = supplied_patient_label or inferred_patient_label
+    uploaded_at = int(time.time())
     texts, metadatas, ids = [], [], []
     for index, chunk in enumerate(chunks):
         metadata = chunk["metadata"].copy()
@@ -97,6 +102,8 @@ def add_documents(
             "patient_label": effective_patient_label,
             "report_id": metadata.get("report_id", ""),
             "report_date": metadata.get("report_date", ""),
+            # Used by retention purges (RETENTION_DAYS).
+            "uploaded_at": uploaded_at,
         })
         metadatas.append(metadata)
         texts.append(chunk["text"])
@@ -132,6 +139,55 @@ def delete_document(document_name: str, session_id: str = "global", document_id:
     if document_id:
         clauses.append({"document_id": document_id})
     collection.delete(where={"$and": clauses})
+
+
+def delete_document_by_id(session_id: str, document_id: str) -> List[Dict]:
+    """Delete every chunk of one upload in one session.
+
+    Returns the distinct (document_id, document_name) records that were deleted,
+    so the caller can remove the stored PDF file. Scoped by session_id, so one
+    session can never delete another session's upload.
+    """
+    where = {"$and": [{"session_id": session_id}, {"document_id": document_id}]}
+    found = collection.get(where=where, include=["metadatas"])
+    ids = found.get("ids") or []
+    if not ids:
+        return []
+    names = {
+        (meta or {}).get("document_name", "")
+        for meta in (found.get("metadatas") or [])
+    }
+    collection.delete(ids=ids)
+    return [{"document_id": document_id, "document_name": name} for name in sorted(names) if name]
+
+
+def purge_expired_documents(retention_days: int, now: Optional[float] = None) -> List[Dict]:
+    """Delete chunks uploaded more than ``retention_days`` ago.
+
+    Returns the deleted (session_id, document_id, document_name) records so the
+    caller can remove stored PDF files. Chunks indexed before ``uploaded_at``
+    existed carry no timestamp and are not touched here.
+    """
+    if retention_days <= 0:
+        return []
+    cutoff = int((now if now is not None else time.time()) - retention_days * 86400)
+    found = collection.get(where={"uploaded_at": {"$lt": cutoff}}, include=["metadatas"])
+    ids = found.get("ids") or []
+    if not ids:
+        return []
+    records = {
+        (
+            (meta or {}).get("session_id", ""),
+            (meta or {}).get("document_id", ""),
+            (meta or {}).get("document_name", ""),
+        )
+        for meta in (found.get("metadatas") or [])
+    }
+    collection.delete(ids=ids)
+    return [
+        {"session_id": s, "document_id": d, "document_name": n}
+        for s, d, n in sorted(records)
+    ]
 
 
 def list_document_records(session_id: str = "global") -> List[Dict]:
