@@ -338,6 +338,7 @@ def ensure_bootstrap_user() -> Optional[User]:
 # ── tokens ───────────────────────────────────────────────────────────────────
 
 _secret_cache = {}
+_MIN_SECRET_BYTES = 32
 
 
 def _secret() -> bytes:
@@ -346,17 +347,30 @@ def _secret() -> bytes:
     path = os.path.join(config.DATA_DIR, ".auth_secret")
     if path not in _secret_cache:
         os.makedirs(config.DATA_DIR, exist_ok=True)
+        value = b""
         try:
-            with open(path, "rb") as handle:
-                value = handle.read().strip()
-        except FileNotFoundError:
-            value = secrets.token_urlsafe(48).encode("ascii")
             fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        except FileExistsError:
+            # Another process created it a moment ago and may still be writing.
+            # An empty or half-written key must never be used: it would sign
+            # (and authenticate the UI to the API) with a guessable secret.
+            for _ in range(40):
+                with open(path, "rb") as handle:
+                    value = handle.read().strip()
+                if len(value) >= _MIN_SECRET_BYTES:
+                    break
+                time.sleep(0.05)
+        else:
+            value = secrets.token_urlsafe(48).encode("ascii")
             with os.fdopen(fd, "wb") as handle:
                 handle.write(value)
             logger.warning(
                 "AUTH_SECRET_KEY is not set: generated a signing key in %s. "
                 "Set AUTH_SECRET_KEY when running more than one instance.", path,
+            )
+        if len(value) < _MIN_SECRET_BYTES:
+            raise RuntimeError(
+                f"The signing key file {path} is empty or incomplete. Delete it, or set AUTH_SECRET_KEY."
             )
         _secret_cache[path] = value
     return _secret_cache[path]

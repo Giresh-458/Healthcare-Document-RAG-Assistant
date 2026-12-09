@@ -135,28 +135,41 @@ def _sso_logged_in():
 
 
 def _exchange_sso():
-    """Trade the verified SSO session for an API token. Returns an error message or None."""
+    """Trade the verified SSO session for an API token.
+
+    Returns (message, permanent): ``message`` is None on success; ``permanent`` is
+    True when retrying cannot help (this account is refused), False for a
+    temporary failure (API restarting, rate limit).
+    """
+    claims = oidc.claims_from_streamlit_user(st.user)
+    if oidc.raw_session_expired(claims):
+        # Streamlit's own sign-in cookie lasts weeks, so the provider has to be asked again.
+        return oidc.SESSION_EXPIRED_MESSAGE, True
     try:
         res = requests.post(
             f"{API_URL}/auth/oidc/exchange",
-            json=oidc.claims_from_streamlit_user(st.user),
+            json=claims,
             headers={**_gate_headers(), "X-Service-Auth": auth_store.service_secret()},
             timeout=20,
         )
     except requests.RequestException:
-        return "Could not reach the backend. Please try again."
+        return "Could not reach the backend. Please try again.", False
+    if res.status_code == 401:
+        return ("Single sign-on is misconfigured: the web app and the API must use the same AUTH_SECRET_KEY. "
+                "Ask an administrator."), True
     if res.status_code != 200:
         try:
-            return str(res.json().get("detail", "Single sign-on failed."))
+            detail = str(res.json().get("detail", "Single sign-on failed."))
         except ValueError:
-            return "Single sign-on failed."
+            detail = "Single sign-on failed."
+        return detail, res.status_code == 403
     data = res.json()
     st.session_state.auth_token = data["access_token"]
     st.session_state.auth_username = data["username"]
     st.session_state.auth_expires_at = time.time() + max(60, int(data["expires_in"]) - 30)
     st.session_state.auth_via_sso = True
     st.session_state.pop("auth_notice", None)
-    return None
+    return None, False
 
 
 _auth_config = _fetch_auth_config() or {}
@@ -167,17 +180,25 @@ if AUTH_ENABLED:
         st.session_state.pop("auth_token", None)
         st.session_state["auth_notice"] = "Your session expired. Please sign in again."
     if not st.session_state.get("auth_token") and _OIDC_ON and _sso_logged_in():
-        # The identity provider already vouched for this browser. A refusal is
-        # remembered, so reruns do not keep calling the API (and its rate limit).
-        if "sso_error" not in st.session_state:
-            st.session_state["sso_error"] = _exchange_sso()
-        if st.session_state["sso_error"]:
-            render_sign_in(_sign_in, None, notice=st.session_state["sso_error"], local_login=False)
-            if st.button("Sign out", use_container_width=True):
-                st.session_state.pop("sso_error", None)
-                st.logout()
+        # The identity provider already vouched for this browser. A refusal by the
+        # allow-list is remembered, so reruns do not keep calling the API; a
+        # temporary failure is retried on the next run (the "Try again" button).
+        problem = st.session_state.get("sso_denied")
+        if problem is None:
+            problem, permanent = _exchange_sso()
+            if problem and permanent:
+                st.session_state["sso_denied"] = problem
+        if problem:
+            render_sign_in(
+                _sign_in, None, notice=problem,
+                local_login=bool(_auth_config.get("local_login_enabled", True)),
+            )
+            if "sso_denied" not in st.session_state:
+                st.button("Try again", use_container_width=True)  # any click reruns the script
+            if st.button("Sign in again" if problem == oidc.SESSION_EXPIRED_MESSAGE else "Sign out", use_container_width=True):
+                st.session_state.pop("sso_denied", None)
+                st.logout()  # ends Streamlit's sign-in cookie; the next sign-in goes back to the provider
             st.stop()
-        st.session_state.pop("sso_error", None)
     if not st.session_state.get("auth_token"):
         render_sign_in(
             _sign_in,
@@ -359,7 +380,7 @@ with st.sidebar:
         st.caption(f"Signed in as **{st.session_state.get('auth_username', '')}**")
         if st.button("Sign out", use_container_width=True):
             via_sso = st.session_state.get("auth_via_sso")
-            for key in ("auth_token", "auth_username", "auth_expires_at", "auth_via_sso", "sso_error", "messages"):
+            for key in ("auth_token", "auth_username", "auth_expires_at", "auth_via_sso", "sso_denied", "messages"):
                 st.session_state.pop(key, None)
             if via_sso:
                 st.logout()  # also ends the identity-provider session, or the next run would sign straight back in

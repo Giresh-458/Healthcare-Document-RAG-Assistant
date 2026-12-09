@@ -7,6 +7,7 @@ Environment:
 - PORT (default 8501): Streamlit port (many PaaS platforms set PORT).
 """
 import os
+import re
 os.environ["USE_TF"] = "0"
 os.environ["TF_ENABLE_ONEDNN_OPTS"] = "0"
 
@@ -38,17 +39,39 @@ def _wait_for_backend(url: str, proc: subprocess.Popen, timeout: float) -> bool:
 def _prepare_sso_secrets() -> None:
     """Give Streamlit its [auth] settings, built from the OIDC_* variables.
 
-    The file is written into the data directory (mode 600) and registered with
-    STREAMLIT_SECRETS_FILES. A deployment that already sets that variable, or
-    keeps its own .streamlit/secrets.toml with an [auth] section, is left alone.
+    The settings go into a generated file in the data directory (mode 600),
+    registered through STREAMLIT_SECRETS_FILES. Registering a file replaces
+    Streamlit's default lookup, so the default secrets files that exist
+    (~/.streamlit/secrets.toml, ./.streamlit/secrets.toml) are listed first and
+    keep working. Nothing is generated when STREAMLIT_SECRETS_FILES is already
+    set, or when one of those files has its own [auth] section: the operator
+    then manages Streamlit's sign-in settings.
     """
     from app import config, oidc
 
     if not config.OIDC_ENABLED or os.environ.get("STREAMLIT_SECRETS_FILES"):
         return
-    path = oidc.write_streamlit_secrets(os.path.join(config.DATA_DIR, ".streamlit-secrets.toml"))
-    os.environ["STREAMLIT_SECRETS_FILES"] = path
-    print(f"[INFO] Single sign-on enabled ({config.OIDC_ISSUER}); Streamlit auth settings written to {path}", flush=True)
+    defaults = [
+        os.path.abspath(os.path.expanduser(os.path.join("~", ".streamlit", "secrets.toml"))),
+        os.path.abspath(os.path.join(".streamlit", "secrets.toml")),
+    ]
+    existing = [path for path in dict.fromkeys(defaults) if os.path.isfile(path)]
+    for path in existing:
+        if oidc.secrets_file_has_auth(path):
+            print(f"[INFO] Using the [auth] section in {path} for single sign-on", flush=True)
+            return
+    target = oidc.write_streamlit_secrets(os.path.abspath(os.path.join(config.DATA_DIR, ".streamlit-secrets.toml")))
+    files = existing + [target]
+    # Streamlit splits this variable on whitespace, so a path containing a space
+    # would silently become two wrong paths and sign-in would fail.
+    if any(re.search(r"\s", path) for path in files):
+        sys.exit(
+            "[ERROR] Single sign-on needs secrets file paths without spaces, but one of these has a space: "
+            + ", ".join(files)
+            + ". Use a DATA_DIR without spaces, or set STREAMLIT_SECRETS_FILES yourself."
+        )
+    os.environ["STREAMLIT_SECRETS_FILES"] = " ".join(files)
+    print(f"[INFO] Single sign-on enabled ({config.OIDC_ISSUER}); Streamlit auth settings written to {target}", flush=True)
 
 
 def _handle_sigterm(signum, frame):

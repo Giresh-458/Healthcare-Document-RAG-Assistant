@@ -5,6 +5,7 @@ and never uses server-side keys for answering questions.
 """
 import logging
 import os
+from urllib.parse import urlparse
 
 os.environ["USE_TF"] = "0"
 os.environ["TF_ENABLE_ONEDNN_OPTS"] = "0"
@@ -132,6 +133,22 @@ OIDC_ALLOW_ANY_USER = _bool_env("OIDC_ALLOW_ANY_USER", False)
 OIDC_REQUIRE_EMAIL_VERIFIED = _bool_env("OIDC_REQUIRE_EMAIL_VERIFIED", True)
 # false: password sign-in and registration are refused; SSO is the only way in.
 LOCAL_LOGIN_ENABLED = _bool_env("LOCAL_LOGIN_ENABLED", True)
+# How long a single sign-on session may last. Streamlit keeps its sign-in cookie
+# for 30 days and does not ask the provider again, so the age of the ID token
+# (its `iat` claim) is checked here instead: after this many hours the user must
+# sign in at the provider again, which is when removal there takes effect.
+OIDC_MAX_SESSION_HOURS = _int_env("OIDC_MAX_SESSION_HOURS", 8)
+# Sign-in exchanges per minute for one identity-provider account (not per address).
+RATE_LIMIT_SSO_PER_IDENTITY = _int_env("RATE_LIMIT_SSO_PER_IDENTITY", 10, minimum=0)
+
+
+def _is_secure_url(url: str) -> bool:
+    """https, or plain http only to the loopback host itself (local testing)."""
+    parsed = urlparse(url)
+    if parsed.scheme == "https":
+        return bool(parsed.hostname)
+    return parsed.scheme == "http" and parsed.hostname in {"localhost", "127.0.0.1", "::1"}
+
 
 if OIDC_ENABLED:
     if not AUTH_ENABLED:
@@ -145,10 +162,22 @@ if OIDC_ENABLED:
     ]
     if _missing:
         raise RuntimeError("OIDC_ENABLED is true but these settings are missing: " + ", ".join(_missing))
-    if not OIDC_ISSUER.startswith("https://") and not OIDC_ISSUER.startswith("http://localhost") and not OIDC_ISSUER.startswith("http://127.0.0.1"):
-        raise RuntimeError("OIDC_ISSUER must be an https:// URL")
-    if not OIDC_REDIRECT_URI.endswith("/oauth2callback"):
+    if not _is_secure_url(OIDC_ISSUER):
+        raise RuntimeError("OIDC_ISSUER must be an https:// URL (http:// is allowed only for localhost)")
+    if not _is_secure_url(OIDC_REDIRECT_URI):
+        raise RuntimeError("OIDC_REDIRECT_URI must be an https:// URL (http:// is allowed only for localhost)")
+    if not urlparse(OIDC_REDIRECT_URI).path.endswith("/oauth2callback"):
         raise RuntimeError("OIDC_REDIRECT_URI must end with /oauth2callback")
+    if OIDC_ALLOW_ANY_USER and (OIDC_ALLOWED_EMAIL_DOMAINS or OIDC_ALLOWED_EMAILS):
+        raise RuntimeError(
+            "OIDC_ALLOW_ANY_USER=true conflicts with OIDC_ALLOWED_EMAIL_DOMAINS / OIDC_ALLOWED_EMAILS: "
+            "choose one (an allow-list, or everyone the provider authenticates)"
+        )
+    if not AUTH_SECRET_KEY:
+        raise RuntimeError(
+            "OIDC_ENABLED requires AUTH_SECRET_KEY (32+ characters), identical for the web app and the API: "
+            "it also authenticates the web app to the API's sign-in exchange"
+        )
     if len(OIDC_COOKIE_SECRET) < 32:
         raise RuntimeError("OIDC_COOKIE_SECRET must be at least 32 characters")
 if AUTH_ENABLED and not OIDC_ENABLED and not LOCAL_LOGIN_ENABLED:

@@ -383,6 +383,7 @@ class OidcIdentity(BaseModel):
     email: str = Field(default="", max_length=320)
     email_verified: bool = False
     name: str = Field(default="", max_length=256)
+    issued_at: int = Field(default=0, ge=0)  # `iat` of the ID token (epoch seconds)
 
 
 @app.post("/auth/oidc/exchange", dependencies=[Depends(require_app_token)])
@@ -404,7 +405,11 @@ def oidc_exchange(
     if not auth.verify_service_secret(x_service_auth or ""):
         _audit("sso_exchange_rejected", None, ip=_client_ip(request))
         raise HTTPException(status_code=401, detail="Invalid service credentials")
-    _login_rate_limit(request, "sso")
+    # Limited per identity-provider account, not per address: in the default
+    # setup every request comes from the web app, so an address-keyed bucket
+    # would let one refused account lock everyone else out.
+    identity_key = hashlib.sha256(f"{identity.issuer}\0{identity.subject}".encode("utf-8")).hexdigest()[:32]
+    _enforce_rate_limit("sso", identity_key, config.RATE_LIMIT_SSO_PER_IDENTITY, config.RATE_LIMIT_LOGIN_GLOBAL)
     try:
         user = oidc.provision_user(identity.model_dump())
     except oidc.SsoDenied as exc:

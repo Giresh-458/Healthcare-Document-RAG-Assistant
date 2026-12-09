@@ -101,31 +101,46 @@ if config.AUTH_ENABLED:
             return False
 
     def _exchange_sso():
-        """Map the verified SSO session to a local account. Returns an error message or None."""
+        """Map the verified SSO session to a local account.
+
+        Returns (message, permanent): ``message`` is None on success; ``permanent`` is
+        True when retrying cannot help (this account is refused).
+        """
+        claims = oidc.claims_from_streamlit_user(st.user)
+        if oidc.raw_session_expired(claims):
+            # Streamlit's own sign-in cookie lasts weeks, so the provider has to be asked again.
+            return oidc.SESSION_EXPIRED_MESSAGE, True
         try:
-            user = oidc.provision_user(oidc.claims_from_streamlit_user(st.user))
+            user = oidc.provision_user(claims)
         except auth.AuthError as exc:
-            return str(exc)
+            return str(exc), True
+        except Exception:
+            return "Single sign-on is temporarily unavailable. Please try again.", False
         st.session_state.auth_user = user
         st.session_state.auth_expires_at = time.time() + auth.token_lifetime_seconds()
         st.session_state.auth_via_sso = True
         st.session_state.pop("auth_notice", None)
-        return None
+        return None, False
 
     if st.session_state.get("auth_user") and time.time() >= st.session_state.get("auth_expires_at", 0):
         st.session_state.pop("auth_user", None)
         st.session_state["auth_notice"] = "Your session expired. Please sign in again."
     if not st.session_state.get("auth_user") and config.OIDC_ENABLED and _sso_logged_in():
-        # A refusal is remembered so reruns do not repeat the check.
-        if "sso_error" not in st.session_state:
-            st.session_state["sso_error"] = _exchange_sso()
-        if st.session_state["sso_error"]:
-            render_sign_in(_sign_in, None, notice=st.session_state["sso_error"], local_login=False)
-            if st.button("Sign out", use_container_width=True):
-                st.session_state.pop("sso_error", None)
-                st.logout()
+        # A refusal is remembered so reruns do not repeat the check; a temporary
+        # failure is retried on the next run (the "Try again" button).
+        problem = st.session_state.get("sso_denied")
+        if problem is None:
+            problem, permanent = _exchange_sso()
+            if problem and permanent:
+                st.session_state["sso_denied"] = problem
+        if problem:
+            render_sign_in(_sign_in, None, notice=problem, local_login=config.LOCAL_LOGIN_ENABLED)
+            if "sso_denied" not in st.session_state:
+                st.button("Try again", use_container_width=True)  # any click reruns the script
+            if st.button("Sign in again" if problem == oidc.SESSION_EXPIRED_MESSAGE else "Sign out", use_container_width=True):
+                st.session_state.pop("sso_denied", None)
+                st.logout()  # ends Streamlit's sign-in cookie; the next sign-in goes back to the provider
             st.stop()
-        st.session_state.pop("sso_error", None)
     if not st.session_state.get("auth_user"):
         render_sign_in(
             _sign_in,
@@ -189,7 +204,7 @@ with st.sidebar:
         st.caption(f"Signed in as **{st.session_state.auth_user.username}**")
         if st.button("Sign out", use_container_width=True):
             via_sso = st.session_state.get("auth_via_sso")
-            for key in ("auth_user", "auth_expires_at", "auth_via_sso", "sso_error", "messages"):
+            for key in ("auth_user", "auth_expires_at", "auth_via_sso", "sso_denied", "messages"):
                 st.session_state.pop(key, None)
             if via_sso:
                 st.logout()  # also ends the identity-provider session, or the next run would sign straight back in

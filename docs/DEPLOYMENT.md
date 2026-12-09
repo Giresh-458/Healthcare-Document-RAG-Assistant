@@ -82,9 +82,10 @@ OIDC_CLIENT_SECRET=...
 OIDC_REDIRECT_URI=https://healthrag.example.org/oauth2callback
 OIDC_COOKIE_SECRET=<openssl rand -hex 32>
 OIDC_ALLOWED_EMAIL_DOMAINS=contoso.com
+AUTH_SECRET_KEY=<openssl rand -hex 32>   # required with SSO, see section 4
 ```
 
-The app refuses to start when a required setting is missing or unsafe (issuer not https, redirect URI not ending in `/oauth2callback`, cookie secret under 32 characters). `docker compose up -d` and `python run.py` write Streamlit's `[auth]` settings to `<DATA_DIR>/.streamlit-secrets.toml` (owner-only) and point Streamlit at it. If you start Streamlit yourself (`streamlit run ...`) or deploy on Streamlit Community Cloud, generate the section with `python -m app.oidc secrets` and put it in `.streamlit/secrets.toml` (or the Cloud secrets editor), and set the `OIDC_*` variables as well.
+The app refuses to start when a setting is missing or unsafe: the issuer or redirect URI is not `https://` (plain `http://` is accepted only for the host `localhost` / `127.0.0.1` itself, for local testing), the redirect URI does not end in `/oauth2callback`, the cookie secret is under 32 characters, `AUTH_SECRET_KEY` is not set, or `OIDC_ALLOW_ANY_USER` is combined with an allow-list. `docker compose up -d` and `python run.py` write Streamlit's `[auth]` settings to `<DATA_DIR>/.streamlit-secrets.toml` (owner-only) and point Streamlit at it. Streamlit's usual secrets files (`~/.streamlit/secrets.toml` and `.streamlit/secrets.toml`) are listed first and keep working; if one of them already has an `[auth]` section, that one is used and nothing is generated. The file paths must not contain spaces (Streamlit splits the setting on whitespace), and `run.py` stops with an explanation if they do. If you start Streamlit yourself (`streamlit run ...`) or deploy on Streamlit Community Cloud, generate the section with `python -m app.oidc secrets` and put it in `.streamlit/secrets.toml` (or the Cloud secrets editor), and set the `OIDC_*` variables as well.
 
 ### 3. Who is let in
 
@@ -93,7 +94,7 @@ Authenticating at the provider only proves who someone is; this deployment decid
 1. The ID token's `iss` equals `OIDC_ISSUER`, and it carries a subject.
 2. The email is verified by the provider (`OIDC_REQUIRE_EMAIL_VERIFIED`).
 3. The email address is listed in `OIDC_ALLOWED_EMAILS`, or its domain is **exactly** one of `OIDC_ALLOWED_EMAIL_DOMAINS` (`alice@corp.example.evil.com` does not match `corp.example`, nor does a subdomain).
-4. Or you set `OIDC_ALLOW_ANY_USER=true`, which admits everyone the provider authenticates. Do that only if the provider itself is restricted to your organisation.
+4. Or you set `OIDC_ALLOW_ANY_USER=true`, which admits everyone the provider authenticates. Do that only if the provider itself is restricted to your organisation. It cannot be combined with a list: the app refuses to start, and a list always takes precedence.
 
 With no list and no `OIDC_ALLOW_ANY_USER`, nobody is admitted. Refusals show the user a reason and are written to the audit log (`sso_denied`).
 
@@ -108,9 +109,10 @@ browser ─▶ Streamlit ◀──▶ identity provider      (authorization code
 ```
 
 - Streamlit validates the provider's tokens and keeps a signed sign-in cookie. The API cannot see the ID token, so the UI passes the verified claims to `/auth/oidc/exchange` together with a **service secret** derived from `AUTH_SECRET_KEY`. Without that secret the endpoint answers 401 and mints nothing. The API applies the allow-list itself, so a bug in the UI cannot widen it.
-- The service secret proves the caller is this deployment's own UI. **Keep the API private** (Compose does: it listens on the container's loopback) and keep `AUTH_SECRET_KEY` secret and identical for the UI and the API. Anyone who holds the secret and can reach the API can sign in as any identity the allow-list admits.
+- The service secret proves the caller is this deployment's own UI. **Keep the API private** (Compose does: it listens on the container's loopback) and keep `AUTH_SECRET_KEY` secret and identical for the UI and the API. The app will not start with SSO enabled unless `AUTH_SECRET_KEY` is set, because a key generated separately on each side would not match, and a half-written key file must never be used. Anyone who holds the secret and can reach the API can sign in as any identity the allow-list admits.
 - Signing out also ends the Streamlit sign-in cookie, so the next visit does not sign straight back in. It does not end the session at the provider (they may still be signed in there).
-- API access tokens last `AUTH_TOKEN_TTL_HOURS` (8). While the provider session cookie is valid, the UI silently gets a new one, so SSO users are re-checked against the allow-list and the disabled flag at every token renewal, not continuously. To remove someone right away: disable the account (`disable-user`), which also invalidates their current token, and remove them from the provider or the allow-list.
+- **How long a session lasts, and removing someone.** Streamlit keeps its sign-in cookie for 30 days and never asks the provider again, so on its own, removing a person at the provider would change nothing for weeks. The app therefore checks the age of the provider's login (the ID token's `iat`) and, after `OIDC_MAX_SESSION_HOURS` (default 8), refuses the session with "Your single sign-on session has expired" and a "Sign in again" button, which sends the user back to the provider, where a removed or suspended person is turned away. API access tokens last `AUTH_TOKEN_TTL_HOURS` (8) and are renewed silently within that window, re-checking the allow-list and the disabled flag at each renewal. **Worst case after removing someone at the provider alone: up to `OIDC_MAX_SESSION_HOURS` plus `AUTH_TOKEN_TTL_HOURS` of continued access.** To cut access immediately, also run `python -m app.auth disable-user NAME` (it invalidates their current token) or take them off the allow-list.
+- **Rate limiting.** Sign-in exchanges are limited per provider account (`RATE_LIMIT_SSO_PER_IDENTITY`, default 10 per minute), not per address: in this setup every request comes from the web app, so an address-based limit would let one refused account lock everybody out. Temporary failures (API restarting, limit reached) show a "Try again" button; refusals by the allow-list are not retried automatically. A refused user can still use a local account from the same screen if local login is enabled.
 - Changes at the provider (name, email) do not rename the local account; the identity is the issuer plus subject.
 
 ### 5. Limits

@@ -2,6 +2,7 @@
 import os
 import subprocess
 import sys
+import time
 import tomllib
 
 import pytest
@@ -33,7 +34,8 @@ def sso_on(monkeypatch, tmp_path):
 
 
 def claims(**overrides):
-    base = {"iss": ISSUER, "sub": "sub-123", "email": "alice@corp.example", "email_verified": True, "name": "Alice"}
+    base = {"iss": ISSUER, "sub": "sub-123", "email": "alice@corp.example", "email_verified": True,
+            "name": "Alice", "iat": int(time.time())}
     base.update(overrides)
     return base
 
@@ -207,10 +209,11 @@ def test_secrets_file_is_written_where_asked(monkeypatch, tmp_path):
 
 def _exchange(client, identity=None, secret=None):
     headers = {"X-Service-Auth": auth.service_secret() if secret is None else secret}
-    return client.post("/auth/oidc/exchange", json=identity or {
+    payload = {"issued_at": int(time.time()), **(identity or {
         "issuer": ISSUER, "subject": "sub-123", "email": "alice@corp.example",
         "email_verified": True, "name": "Alice",
-    }, headers=headers)
+    })}
+    return client.post("/auth/oidc/exchange", json=payload, headers=headers)
 
 
 def test_auth_config_advertises_sso(client):
@@ -258,17 +261,38 @@ def test_exchange_is_404_when_sso_is_disabled(client, monkeypatch):
     assert _exchange(client).status_code == 404
 
 
-def test_exchange_is_rate_limited(client, monkeypatch):
-    monkeypatch.setattr(config, "RATE_LIMIT_LOGIN_PER_IP", 2)
+def test_exchange_is_rate_limited_per_identity(client, monkeypatch):
+    monkeypatch.setattr(config, "RATE_LIMIT_SSO_PER_IDENTITY", 2)
     codes = [_exchange(client).status_code for _ in range(3)]
     assert codes == [200, 200, 429]
+
+
+def test_one_refused_identity_cannot_lock_everyone_else_out(client, monkeypatch):
+    """Every request comes from the web app's address, so the limit must not be keyed on it."""
+    monkeypatch.setattr(config, "RATE_LIMIT_SSO_PER_IDENTITY", 2)
+    attacker = {"issuer": ISSUER, "subject": "mallory", "email": "m@evil.example", "email_verified": True}
+    assert [_exchange(client, attacker).status_code for _ in range(4)] == [403, 403, 429, 429]
+    # A different person, from the very same client address, is unaffected.
+    assert _exchange(client).status_code == 200
+
+
+def test_exchange_refuses_a_stale_or_untimed_session(client):
+    stale = int(time.time()) - (config.OIDC_MAX_SESSION_HOURS * 3600 + 60)
+    identity = {"issuer": ISSUER, "subject": "s", "email": "a@corp.example", "email_verified": True}
+    for issued_at in (stale, 0, int(time.time()) + 3600):
+        headers = {"X-Service-Auth": auth.service_secret()}
+        response = client.post("/auth/oidc/exchange", json={**identity, "issued_at": issued_at}, headers=headers)
+        assert response.status_code == 403, issued_at
+        assert "expired" in response.json()["detail"]
+    assert auth.user_count() == 0
 
 
 def test_exchange_honours_the_shared_api_gate(client, monkeypatch):
     monkeypatch.setattr(main_module, "APP_API_TOKEN", "gate")
     assert _exchange(client).status_code == 401
     ok = client.post("/auth/oidc/exchange", headers={"X-Service-Auth": auth.service_secret(), "X-App-Token": "gate"},
-                     json={"issuer": ISSUER, "subject": "s", "email": "a@corp.example", "email_verified": True})
+                     json={"issuer": ISSUER, "subject": "s", "email": "a@corp.example", "email_verified": True,
+                           "issued_at": int(time.time())})
     assert ok.status_code == 200
 
 
@@ -313,7 +337,7 @@ def _import_config(**env):
 
 
 VALID = {
-    "AUTH_ENABLED": "true", "OIDC_ENABLED": "true", "OIDC_ISSUER": ISSUER, "OIDC_CLIENT_ID": "id",
+    "AUTH_ENABLED": "true", "AUTH_SECRET_KEY": "k" * 40, "OIDC_ENABLED": "true", "OIDC_ISSUER": ISSUER, "OIDC_CLIENT_ID": "id",
     "OIDC_CLIENT_SECRET": "secret", "OIDC_REDIRECT_URI": "https://h.example/oauth2callback",
     "OIDC_COOKIE_SECRET": "c" * 32,
 }
@@ -343,3 +367,160 @@ def test_unsafe_sso_settings_are_rejected(overrides, message):
 def test_disabling_password_login_without_sso_is_rejected():
     result = _import_config(AUTH_ENABLED="true", LOCAL_LOGIN_ENABLED="false")
     assert result.returncode != 0 and "OIDC_ENABLED" in result.stderr
+
+
+@pytest.mark.parametrize("overrides", [
+    {"OIDC_ISSUER": "http://localhost.evil.example"},       # prefix match used to let these through
+    {"OIDC_ISSUER": "http://127.0.0.1.evil.example"},
+    {"OIDC_ISSUER": "http://localhost@evil.example"},
+    {"OIDC_ISSUER": "ftp://idp.example.org"},
+    {"OIDC_ISSUER": "https://"},
+    {"OIDC_REDIRECT_URI": "http://app.example.com/oauth2callback"},
+    {"OIDC_REDIRECT_URI": "http://localhost.evil.example/oauth2callback"},
+])
+def test_plain_http_is_only_allowed_for_the_loopback_host_itself(overrides):
+    result = _import_config(**{**VALID, **overrides})
+    assert result.returncode != 0 and ("https" in result.stderr), result.stderr[-300:]
+
+
+@pytest.mark.parametrize("overrides", [
+    {"OIDC_ISSUER": "http://localhost:9100", "OIDC_REDIRECT_URI": "http://localhost:8501/oauth2callback"},
+    {"OIDC_ISSUER": "http://127.0.0.1:9100", "OIDC_REDIRECT_URI": "http://127.0.0.1:8501/oauth2callback"},
+    {"OIDC_ISSUER": "https://login.microsoftonline.com/tenant/v2.0"},
+])
+def test_loopback_http_and_https_issuers_are_accepted(overrides):
+    assert _import_config(**{**VALID, **overrides}).returncode == 0
+
+
+def test_allow_any_user_together_with_an_allow_list_is_rejected_at_startup():
+    result = _import_config(**{**VALID, "OIDC_ALLOW_ANY_USER": "true", "OIDC_ALLOWED_EMAIL_DOMAINS": "contoso.com"})
+    assert result.returncode != 0 and "conflicts" in result.stderr
+
+
+def test_sso_requires_an_explicit_signing_key():
+    result = _import_config(**{**VALID, "AUTH_SECRET_KEY": ""})
+    assert result.returncode != 0 and "AUTH_SECRET_KEY" in result.stderr
+
+
+def test_an_allow_list_always_wins_over_allow_any_user_at_runtime(monkeypatch):
+    """Defence in depth: even if the settings were combined, the list is not widened."""
+    monkeypatch.setattr(config, "OIDC_ALLOW_ANY_USER", True)
+    with pytest.raises(oidc.SsoDenied, match="permitted"):
+        oidc.provision_user(claims(email="someone@gmail.example", sub="g"))
+    assert oidc.provision_user(claims()).username == "alice@corp.example"
+
+
+# ── session age ──────────────────────────────────────────────────────────────
+
+def test_sessions_older_than_the_limit_are_refused_and_fresh_ones_pass(monkeypatch):
+    monkeypatch.setattr(config, "OIDC_MAX_SESSION_HOURS", 8)
+    now = 1_000_000_000
+    assert oidc.provision_user(claims(iat=now - 7 * 3600), now=now).username == "alice@corp.example"
+    with pytest.raises(oidc.SsoDenied, match="expired"):
+        oidc.provision_user(claims(iat=now - 9 * 3600), now=now)
+
+
+@pytest.mark.parametrize("iat", [0, None, "soon", -5])
+def test_a_session_without_a_usable_timestamp_is_refused(iat):
+    with pytest.raises(oidc.SsoDenied, match="expired"):
+        oidc.provision_user(claims(iat=iat))
+
+
+def test_a_timestamp_from_the_future_is_refused_beyond_clock_skew():
+    now = 1_000_000_000
+    assert oidc.provision_user(claims(iat=now + 120), now=now)  # two minutes of skew is fine
+    with pytest.raises(oidc.SsoDenied, match="expired"):
+        oidc.provision_user(claims(iat=now + 3600, sub="other"), now=now)
+
+
+def test_streamlit_claims_carry_the_issue_time():
+    class FakeUser(dict):
+        def to_dict(self):
+            return dict(self)
+
+    raw = oidc.claims_from_streamlit_user(FakeUser(iss=ISSUER, sub="s", email="a@corp.example", iat=1234))
+    assert raw["issued_at"] == 1234 and oidc.normalize_claims(raw).issued_at == 1234
+
+
+# ── signing key file ─────────────────────────────────────────────────────────
+
+def test_an_empty_signing_key_file_is_never_used(monkeypatch, tmp_path):
+    """A half-written key would make every signature, and the UI-to-API secret, guessable."""
+    monkeypatch.setattr(config, "AUTH_SECRET_KEY", "")
+    monkeypatch.setattr(config, "DATA_DIR", str(tmp_path))
+    monkeypatch.setattr(auth, "_secret_cache", {})
+    monkeypatch.setattr(auth.time, "sleep", lambda seconds: None)
+    (tmp_path / ".auth_secret").write_bytes(b"")
+    with pytest.raises(RuntimeError, match="empty or incomplete"):
+        auth.service_secret()
+
+
+def test_a_key_that_finishes_being_written_is_picked_up(monkeypatch, tmp_path):
+    monkeypatch.setattr(config, "AUTH_SECRET_KEY", "")
+    monkeypatch.setattr(config, "DATA_DIR", str(tmp_path))
+    monkeypatch.setattr(auth, "_secret_cache", {})
+    path = tmp_path / ".auth_secret"
+    path.write_bytes(b"")
+    calls = []
+
+    def finish_writing(seconds):
+        calls.append(seconds)
+        path.write_bytes(b"k" * 64)
+
+    monkeypatch.setattr(auth.time, "sleep", finish_writing)
+    assert auth.service_secret() == auth.service_secret()
+    assert calls  # it waited instead of caching the empty key
+    assert auth._secret_cache[str(path)] == b"k" * 64
+
+
+# ── run.py: Streamlit secrets handling ───────────────────────────────────────
+
+@pytest.fixture
+def run_module(monkeypatch, tmp_path):
+    import importlib
+
+    home, project = tmp_path / "home", tmp_path / "project"
+    (home / ".streamlit").mkdir(parents=True)
+    (project / ".streamlit").mkdir(parents=True)
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("USERPROFILE", str(home))
+    monkeypatch.chdir(project)
+    monkeypatch.delenv("STREAMLIT_SECRETS_FILES", raising=False)
+    monkeypatch.setattr(config, "DATA_DIR", str(tmp_path / "data"))
+    for name, value in (("OIDC_CLIENT_ID", "id"), ("OIDC_CLIENT_SECRET", "secret"),
+                        ("OIDC_COOKIE_SECRET", "c" * 40), ("OIDC_REDIRECT_URI", "https://h.example/oauth2callback")):
+        monkeypatch.setattr(config, name, value)
+    return importlib.import_module("run"), home, project
+
+
+def test_generated_secrets_keep_the_default_secrets_files_working(run_module, monkeypatch):
+    run, home, project = run_module
+    (project / ".streamlit" / "secrets.toml").write_text('SMTP_HOST = "mail.example"\n', encoding="utf-8")
+    run._prepare_sso_secrets()
+    files = os.environ["STREAMLIT_SECRETS_FILES"].split(" ")
+    assert files[0].endswith(os.path.join(".streamlit", "secrets.toml")) and "project" in files[0]
+    assert files[-1].endswith(".streamlit-secrets.toml")  # generated last, so it takes precedence
+    assert "auth" in tomllib.loads(open(files[-1], encoding="utf-8").read())
+
+
+def test_an_operators_own_auth_section_is_left_alone(run_module):
+    run, home, project = run_module
+    (home / ".streamlit" / "secrets.toml").write_text('[auth]\nclient_id = "theirs"\n', encoding="utf-8")
+    run._prepare_sso_secrets()
+    assert "STREAMLIT_SECRETS_FILES" not in os.environ
+    assert not os.path.exists(os.path.join(config.DATA_DIR, ".streamlit-secrets.toml"))
+
+
+def test_an_explicit_streamlit_secrets_files_setting_is_respected(run_module, monkeypatch):
+    run, home, project = run_module
+    monkeypatch.setenv("STREAMLIT_SECRETS_FILES", "/somewhere/else.toml")
+    run._prepare_sso_secrets()
+    assert os.environ["STREAMLIT_SECRETS_FILES"] == "/somewhere/else.toml"
+
+
+def test_a_secrets_path_with_a_space_stops_the_start_up_with_an_explanation(run_module, monkeypatch, tmp_path):
+    run, home, project = run_module
+    monkeypatch.setattr(config, "DATA_DIR", str(tmp_path / "my data"))
+    with pytest.raises(SystemExit) as exit_info:
+        run._prepare_sso_secrets()
+    assert "space" in str(exit_info.value)
