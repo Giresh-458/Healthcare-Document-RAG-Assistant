@@ -23,7 +23,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field, field_validator
 from starlette.concurrency import run_in_threadpool
 
-from app import auth, config, crypto, oidc
+from app import audit, auth, config, crypto, oidc
 from app.config import METRICS_DIR, configure_logging
 from app.llm_errors import is_provider_auth_error
 from app.pdf_processor import process_pdf
@@ -276,6 +276,13 @@ def _audit(event: str, user: Optional[auth.User], **fields) -> None:
     who = user.id if user is not None else ("anonymous" if config.AUTH_ENABLED else "legacy-session")
     extras = " ".join(f"{key}={value}" for key, value in fields.items())
     audit_logger.info("%s user=%s %s", event, who, extras.strip())
+    try:
+        audit.record(event, user_id=who, ip=fields.get("ip"), **{k: v for k, v in fields.items() if k != "ip"})
+    except audit.AuditError as exc:
+        logger.error("Audit trail could not be written for %s: %s", event, exc)
+        if config.STRICT:
+            # Fail closed: an action that cannot be recorded is not carried out.
+            raise HTTPException(status_code=503, detail="The audit trail is unavailable, so the request was not processed")
 
 
 def _client_ip(request: Request) -> str:
@@ -792,9 +799,9 @@ def delete_document_endpoint(
             detail="Uploads indexed before document IDs existed cannot be deleted individually.",
         )
     safe_id = _safe_component(document_id, "document_id")
+    _audit("delete", user, document_id=safe_id)  # recorded first: a deletion that cannot be logged must not happen
     result = delete_upload(UPLOAD_DIR, safe_session, safe_id)
     if result is None:
         raise HTTPException(status_code=404, detail="Document not found")
-    _audit("delete", user, document_id=safe_id, files=result["files_removed"])
     logger.info("Deleted upload document_id=%s (%d file(s))", safe_id, result["files_removed"])
     return {"message": "Document deleted", **result}

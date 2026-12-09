@@ -189,6 +189,9 @@ if AUTH_ENABLED and not OIDC_ENABLED and not LOCAL_LOGIN_ENABLED:
 
 LOG_LEVEL_NAME = os.getenv("LOG_LEVEL", "INFO").strip().upper()
 
+# Tamper-evident audit trail (see app/audit.py).
+AUDIT_DB_PATH = os.getenv("AUDIT_DB_PATH", os.path.join(DATA_DIR, "audit.db"))
+
 # ── Encryption at rest ─────────────────────────────────────────────────────
 def parse_encryption_keys(raw: str) -> tuple:
     """Base64 keys separated by commas or new lines; each must be exactly 32 bytes."""

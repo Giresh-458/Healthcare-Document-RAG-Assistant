@@ -427,6 +427,16 @@ def verify_token(token: str, now: Optional[float] = None) -> Optional[User]:
 
 # ── command line ─────────────────────────────────────────────────────────────
 
+def _record_admin(event: str, **details) -> None:
+    """Administrative actions from the command line go into the audit trail too."""
+    from app import audit
+
+    try:
+        audit.record(event, user_id="cli", **details)
+    except audit.AuditError as exc:
+        print(f"Warning: {exc}", file=sys.stderr)
+
+
 def _cli(argv) -> int:
     usage = "usage: python -m app.auth create-user NAME | disable-user NAME | enable-user NAME"
     if len(argv) != 2 or argv[0] not in {"create-user", "disable-user", "enable-user"}:
@@ -440,11 +450,13 @@ def _cli(argv) -> int:
                 print("Passwords do not match.", file=sys.stderr)
                 return 1
             user = create_user(name, password)
+            _record_admin("admin_create_user", target=user.id)
             print(f"Created user {user.username}")
         else:
             if not set_disabled(name, command == "disable-user"):
                 print("No such user.", file=sys.stderr)
                 return 1
+            _record_admin("admin_disable_user" if command == "disable-user" else "admin_enable_user", target=name)
             print(f"{'Disabled' if command == 'disable-user' else 'Enabled'} {name}")
     except AuthError as exc:
         print(str(exc), file=sys.stderr)

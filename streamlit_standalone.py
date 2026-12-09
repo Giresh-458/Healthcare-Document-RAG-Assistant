@@ -6,7 +6,7 @@ import base64
 import time
 
 # Import our backend logic directly instead of using requests!
-from app import auth, config, crypto, oidc
+from app import audit, auth, config, crypto, oidc
 from app.config import METRICS_DIR, RETENTION_DAYS, configure_logging
 from app.pdf_processor import PDF_MAGIC, process_pdf, sanitize_filename
 from app.rate_limit import limiter
@@ -20,6 +20,17 @@ from app.bug_report import show_bug_report_dialog
 from app.ui_auth import render_sign_in
 
 configure_logging()
+
+
+def _audit(event, **fields):
+    """Record a security-relevant action. In strict mode an action that cannot be recorded does not happen."""
+    user = st.session_state.get("auth_user")
+    try:
+        audit.record(event, user_id=getattr(user, "id", None) or "standalone", **fields)
+    except audit.AuditError:
+        if config.STRICT:
+            st.error("The audit trail is unavailable, so this action was not carried out.")
+            st.stop()
 
 UPLOAD_DIR = os.getenv("UPLOAD_DIR", "data/uploads")
 MAX_UPLOAD_BYTES = int(os.getenv("MAX_UPLOAD_BYTES", str(5 * 1024 * 1024)))
@@ -78,10 +89,13 @@ if config.AUTH_ENABLED:
         try:
             user = auth.authenticate(username, password)
         except auth.AccountLocked as exc:
+            _audit("login_locked")
             return str(exc)
         except auth.InvalidCredentials:
+            _audit("login_failed")
             return "Invalid username or password."
         st.session_state.auth_user = user
+        _audit("login")
         st.session_state.auth_expires_at = time.time() + auth.token_lifetime_seconds()
         st.session_state.messages = []
         st.session_state.pop("auth_notice", None)
@@ -113,10 +127,12 @@ if config.AUTH_ENABLED:
         try:
             user = oidc.provision_user(claims)
         except auth.AuthError as exc:
+            _audit("sso_denied")
             return str(exc), True
         except Exception:
             return "Single sign-on is temporarily unavailable. Please try again.", False
         st.session_state.auth_user = user
+        _audit("sso_login")
         st.session_state.auth_expires_at = time.time() + auth.token_lifetime_seconds()
         st.session_state.auth_via_sso = True
         st.session_state.pop("auth_notice", None)
@@ -338,6 +354,7 @@ with st.sidebar:
                             skipped.append(safe_name)
                             continue
                         document_id = uuid.uuid4().hex
+                        _audit("upload", document_id=document_id)
                         file_path = upload_path(UPLOAD_DIR, st.session_state.session_id, document_id, safe_name)
                         with open(file_path, "wb") as f:
                             f.write(data_bytes)
@@ -483,6 +500,7 @@ with tab1:
                             if m.get("role") in {"user", "assistant"}
                         ]
                         try:
+                            _audit("ask", documents=len(docs_to_send), provider=provider)
                             data = answer_question(
                                 prompt, provider, api_key, None, st.session_state.session_id,
                                 document_ids=docs_to_send,
@@ -530,6 +548,7 @@ with tab2:
 
         if not str(selected_record["document_id"]).startswith("legacy:"):
             if st.button("🗑️ Delete this upload", help="Removes the PDF and its indexed text from this session."):
+                _audit("delete", document_id=selected_record["document_id"])
                 if delete_upload(UPLOAD_DIR, st.session_state.session_id, selected_record["document_id"]):
                     st.session_state["viewer_flash"] = f"Deleted {selected_doc}."
                     st.rerun()
