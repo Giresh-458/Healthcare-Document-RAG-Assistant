@@ -38,11 +38,28 @@ def _where_clause(
             clauses.append({"document_name": document_names[0]})
         else:
             clauses.append({"document_name": {"$in": document_names}})
+    # A str is an exact value; a list matches any of several exact stored values.
     if patient_label:
-        clauses.append({"patient_label": patient_label})
+        clauses.append(_equals_or_in("patient_label", patient_label))
     if report_id:
-        clauses.append({"report_id": report_id})
+        clauses.append(_equals_or_in("report_id", report_id))
     return clauses[0] if len(clauses) == 1 else {"$and": clauses}
+
+
+def _equals_or_in(field: str, value):
+    if isinstance(value, str):
+        return {field: value}
+    return {field: value[0]} if len(value) == 1 else {field: {"$in": list(value)}}
+
+
+def _stored_values(chunks: List[Dict], field: str) -> List[str]:
+    """Exact metadata values present in ``chunks``.
+
+    Chroma compares metadata case-sensitively, while scope matching here is
+    case-insensitive ("patient a" in a question vs "Patient A" stored), so the
+    stored spelling must be used when building a vector-store filter.
+    """
+    return sorted({str(c.get("metadata", {}).get(field, "")) for c in chunks})
 
 
 # Words that follow "Patient" in form fields and prose ("Patient label: Patient A",
@@ -346,8 +363,8 @@ class HybridRetriever:
             document_names,
             session_id,
             document_ids,
-            patient_scope_value if patient_metadata_only else None,
-            report_scope_value if report_metadata_only else None,
+            _stored_values(chunks, "patient_label") if patient_scope_value and patient_metadata_only else None,
+            _stored_values(chunks, "report_id") if report_scope_value and report_metadata_only else None,
         )
 
         def tokenize(value):

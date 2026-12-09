@@ -33,6 +33,8 @@ def process_pdf(
 
     extracted_pages: List[Dict] = []
     with fitz.open(file_path) as doc:
+        if doc.needs_pass:
+            raise ValueError("The PDF is password-protected. Remove the password and upload it again.")
         if len(doc) > max_pages:
             raise ValueError(
                 f"PDF contains {len(doc)} pages; the configured limit is {max_pages}. "
@@ -43,7 +45,11 @@ def process_pdf(
             text = page.get_text("text").strip()
             if len(text) < 50 and OCR_ENABLED:
                 pix = page.get_pixmap(dpi=150)
-                text = extract_text_from_image(pix.tobytes("png"))
+                ocr_text = extract_text_from_image(pix.tobytes("png"))
+                # A short native text layer is still real text: OCR that fails
+                # or finds less must not throw it away.
+                if len(ocr_text) > len(text):
+                    text = ocr_text
             if text:
                 extracted_pages.append(
                     {

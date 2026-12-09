@@ -2,6 +2,7 @@
 import hashlib
 import os
 import re
+import threading
 import time
 import uuid
 from typing import Callable, Dict, List, Optional
@@ -17,22 +18,28 @@ os.makedirs(CHROMA_DIR, exist_ok=True)
 chroma_client = chromadb.PersistentClient(path=CHROMA_DIR)
 collection = chroma_client.get_or_create_collection(name="healthcare_documents")
 _embeddings_instance = None
+_embeddings_lock = threading.Lock()
+
 
 def get_embeddings_model():
     """Load the optional embedding dependency and model only when retrieval needs it."""
     global _embeddings_instance
     if _embeddings_instance is None:
-        import sys
-        if "langchain_core.pydantic_v1" not in sys.modules:
-            try:
-                import pydantic.v1 as pydantic_v1
-                sys.modules["langchain_core.pydantic_v1"] = pydantic_v1
-            except ImportError:
-                pass
-        from langchain_huggingface import HuggingFaceEmbeddings
-        _embeddings_instance = HuggingFaceEmbeddings(
-            model_name="sentence-transformers/all-MiniLM-L6-v2"
-        )
+        # Requests run on worker threads: without the lock, simultaneous first
+        # requests would each load the model into memory.
+        with _embeddings_lock:
+            if _embeddings_instance is None:
+                import sys
+                if "langchain_core.pydantic_v1" not in sys.modules:
+                    try:
+                        import pydantic.v1 as pydantic_v1
+                        sys.modules["langchain_core.pydantic_v1"] = pydantic_v1
+                    except ImportError:
+                        pass
+                from langchain_huggingface import HuggingFaceEmbeddings
+                _embeddings_instance = HuggingFaceEmbeddings(
+                    model_name="sentence-transformers/all-MiniLM-L6-v2"
+                )
     return _embeddings_instance
 
 

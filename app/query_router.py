@@ -2,6 +2,7 @@ import re
 from langchain_core.messages import HumanMessage, SystemMessage
 
 from app.llm_errors import is_provider_auth_error
+from app.llm_text import message_text
 
 class QueryRouter:
     """
@@ -30,7 +31,7 @@ class QueryRouter:
                 SystemMessage(content=system_prompt),
                 HumanMessage(content=question)
             ])
-            raw_content = response.content.strip().upper()
+            raw_content = message_text(response.content).strip().upper()
             first_match = re.search(r"\b(FACTOID|AGGREGATION|IRRELEVANT)\b", raw_content)
             if first_match:
                 return first_match.group(1)

@@ -17,7 +17,8 @@ from typing import Dict, List, Literal, Optional
 from fastapi import Depends, FastAPI, File, Form, Header, HTTPException, Request, UploadFile
 from fastapi.responses import FileResponse
 from fastapi.middleware.cors import CORSMiddleware
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
+from starlette.concurrency import run_in_threadpool
 
 from app import config
 from app.config import METRICS_DIR, configure_logging
@@ -26,9 +27,16 @@ from app.pdf_processor import process_pdf
 from app.rate_limit import limiter
 from app.storage import delete_upload, purge_expired, upload_path
 from app.text_processor import chunk_text
-from app.vector_store import add_documents, find_upload_by_hash, list_documents, list_document_records
+from app.vector_store import (
+    add_documents,
+    delete_document_by_id,
+    find_upload_by_hash,
+    get_embeddings_model,
+    list_documents,
+    list_document_records,
+)
 from app.hybrid_retriever import patient_mentions
-from app.rag import answer_question, _resolve_contextual_followup
+from app.rag import answer_question, asks_about_self, self_reference_response, _resolve_contextual_followup
 
 configure_logging()
 logger = logging.getLogger("healthrag.api")
@@ -46,8 +54,21 @@ def _retention_loop(stop: threading.Event) -> None:
         stop.wait(RETENTION_CHECK_INTERVAL_SEC)
 
 
+def _warm_embeddings() -> None:
+    """Load the embedding model before the first request needs it."""
+    try:
+        get_embeddings_model()
+        logger.info("Embedding model ready")
+    except Exception:
+        # Not fatal: the model is loaded again on first use, where a persistent
+        # failure surfaces as a normal request error.
+        logger.exception("Embedding model warm-up failed")
+
+
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
+    if config.WARMUP_EMBEDDINGS:
+        threading.Thread(target=_warm_embeddings, name="embedding-warmup", daemon=True).start()
     stop = threading.Event()
     worker = None
     if config.RETENTION_DAYS > 0:
@@ -124,8 +145,15 @@ if not APP_API_TOKEN:
 
 def require_app_token(x_app_token: Optional[str] = Header(default=None)):
     """Enforce an optional shared token; use real identity-based auth for multi-user deployments."""
-    if APP_API_TOKEN and not hmac.compare_digest(x_app_token or "", APP_API_TOKEN):
+    # Compare bytes: compare_digest raises TypeError (HTTP 500) for non-ASCII str.
+    if APP_API_TOKEN and not hmac.compare_digest(
+        (x_app_token or "").encode("utf-8"), APP_API_TOKEN.encode("utf-8")
+    ):
         raise HTTPException(status_code=401, detail="Invalid or missing application token")
+
+
+# Longer than any question (4000) or model answer; only bounds abusive requests.
+MAX_HISTORY_MESSAGE_CHARS = 8000
 
 
 class AskRequest(BaseModel):
@@ -143,6 +171,17 @@ class AskRequest(BaseModel):
     system1_threshold: float = Field(default=0.5, ge=0.0, le=1.0)
     # The UIs send the last few turns; the model sees at most 6 earlier messages.
     conversation_history: Optional[List[Dict[str, str]]] = Field(default=None, max_length=20)
+
+    @field_validator("conversation_history")
+    @classmethod
+    def _bound_history_messages(cls, history):
+        """Cap each message so a few huge turns cannot be forwarded to the LLM."""
+        if history is None:
+            return history
+        return [
+            {"role": message.get("role", ""), "content": message.get("content", "")[:MAX_HISTORY_MESSAGE_CHARS]}
+            for message in history
+        ]
 
 
 class System1TestRequest(BaseModel):
@@ -217,6 +256,36 @@ def test_system1_endpoint(req: System1TestRequest):
         raise HTTPException(status_code=500, detail=f"Unexpected error testing System 1 connection: {type(exc).__name__}")
 
 
+def _index_upload(
+    temp_path: str,
+    final_path: str,
+    filename: str,
+    session_id: str,
+    document_id: str,
+    patient_label: str,
+    content_sha256: str,
+):
+    """Blocking half of an upload. Returns (pages, chunks).
+
+    Either the PDF is both indexed and stored, or neither: an index entry
+    without its file could never be previewed or fully deleted.
+    """
+    pages = process_pdf(temp_path, filename, max_pages=MAX_PDF_PAGES)
+    chunks = chunk_text(pages)
+    if not chunks:
+        raise HTTPException(status_code=422, detail="No readable text found in the PDF")
+    add_documents(
+        chunks, session_id, document_id=document_id,
+        patient_label=patient_label, content_sha256=content_sha256,
+    )
+    try:
+        os.replace(temp_path, final_path)
+    except OSError:
+        delete_document_by_id(session_id, document_id)
+        raise
+    return len(pages), len(chunks)
+
+
 @app.post("/upload", dependencies=[Depends(require_app_token)])
 async def upload_document(file: UploadFile = File(...), session_id: str = Form(...), patient_label: str = Form("")):
     filename = _safe_component(file.filename or "", "filename")
@@ -256,7 +325,7 @@ async def upload_document(file: UploadFile = File(...), session_id: str = Form(.
 
         # The same file twice in one session only duplicates every search hit.
         content_sha256 = digest.hexdigest()
-        existing = find_upload_by_hash(safe_session, content_sha256)
+        existing = await run_in_threadpool(find_upload_by_hash, safe_session, content_sha256)
         if existing:
             return {
                 "message": "This file is already uploaded in this session",
@@ -268,29 +337,28 @@ async def upload_document(file: UploadFile = File(...), session_id: str = Form(.
                 "pages_processed": 0,
             }
 
-        pages = process_pdf(temp_path, filename, max_pages=MAX_PDF_PAGES)
-        chunks = chunk_text(pages)
-        if not chunks:
-            raise HTTPException(status_code=422, detail="No readable text found in the PDF")
-
-        add_documents(
-            chunks, safe_session, document_id=document_id,
-            patient_label=patient_label, content_sha256=content_sha256,
+        # PDF parsing, OCR and embedding are CPU-bound and blocking: run them
+        # in a worker thread so the event loop keeps serving other requests.
+        page_count, chunk_count = await run_in_threadpool(
+            _index_upload, temp_path, final_path, filename, safe_session,
+            document_id, patient_label, content_sha256,
         )
-        os.replace(temp_path, final_path)
         return {
             "message": "Upload processed",
             "duplicate": False,
             "document_id": document_id,
             "filename": filename,
             "patient_label": patient_label.strip() or "unspecified",
-            "chunks": len(chunks),
-            "pages_processed": len(pages),
+            "chunks": chunk_count,
+            "pages_processed": page_count,
         }
     except HTTPException:
         raise
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc))
+    except OSError:
+        logger.exception("Could not store uploaded PDF (document_id=%s)", document_id)
+        raise HTTPException(status_code=500, detail="Could not store the uploaded PDF")
     except Exception:
         logger.exception("Could not process uploaded PDF (document_id=%s)", document_id)
         raise HTTPException(status_code=422, detail="Could not process this PDF")
@@ -383,16 +451,8 @@ def ask_question_endpoint(req: AskRequest):
             raise HTTPException(status_code=404, detail="One or more documents were not found in this session")
 
     patient_label = (req.patient_label or "").strip()
-    asks_about_self = bool(re.search(r"\b(my|mine|myself)\b", question, re.IGNORECASE))
-    if asks_about_self:
-        return {
-            "answer": "This prototype has no verified user identity or patient authorization, so I cannot safely answer “my” from an uploaded file or selected label. Ask about a specific patient record you are authorized to access, or add real identity and authorization controls.",
-            "clarification_required": True,
-            "sources": [],
-            "metrics": {"retrieved_chunks": 0},
-            "route": "CLARIFICATION",
-            "structured_data": {"confidence": "low", "medical_entities": [], "requires_doctor_review": True},
-        }
+    if asks_about_self(question):
+        return self_reference_response()
 
     asks_multi_record = bool(re.search(r"\b(all|every|across|each|both|summarize\s+all|summarize\s+across)\b", question, re.IGNORECASE))
     selected_docs = req.document_ids if req.document_ids is not None else (req.document_names or [])

@@ -15,6 +15,8 @@ from app.config import (
     TOP_K,
 )
 from app.grounding import ungrounded_numbers, warning_for as grounding_warning
+from app.llm_errors import is_provider_auth_error
+from app.llm_text import message_text
 from app.schemas import MedicalAnswer
 from app.system1 import evaluate_evidence_sufficiency, DecisionResult, DEFAULT_SUFFICIENCY_THRESHOLD
 
@@ -86,6 +88,26 @@ def _source(chunk):
         "page": metadata.get("page", "?"),
         "report_id": metadata.get("report_id", ""),
         "report_date": metadata.get("report_date", ""),
+    }
+
+
+_SELF_REFERENCE = re.compile(r"\b(my|mine|myself)\b", re.IGNORECASE)
+
+
+def asks_about_self(question: str) -> bool:
+    """True for first-person questions ("my hemoglobin"), which cannot be answered safely."""
+    return bool(_SELF_REFERENCE.search(question or ""))
+
+
+def self_reference_response() -> Dict[str, Any]:
+    """Refusal shared by the API and the standalone UI: there is no verified patient identity."""
+    return {
+        "answer": "This prototype has no verified user identity or patient authorization, so I cannot safely answer “my” from an uploaded file or selected label. Ask about a specific patient record you are authorized to access, or add real identity and authorization controls.",
+        "clarification_required": True,
+        "sources": [],
+        "metrics": {"retrieved_chunks": 0},
+        "route": "CLARIFICATION",
+        "structured_data": {"confidence": "low", "medical_entities": [], "requires_doctor_review": True},
     }
 
 
@@ -654,6 +676,10 @@ def _answer_to_scope_question(
     original = str(previous.get("content", "") or "").strip().rstrip(" .!?")
     if not original or len(current.split()) > 8 or _extract_clinical_test(current):
         return None
+    # The API resolves the reply and then calls answer_question, which resolves
+    # again: a question that already begins with the original is already joined.
+    if current.casefold().startswith(original.casefold()):
+        return None
     names_scope = (
         patient_mentions(current)
         or re.search(r"\b(?:Mr\.|Ms\.|Mrs\.|Dr\.)\s+[A-Za-z]+", current, re.IGNORECASE)
@@ -772,6 +798,12 @@ def answer_question(
         ):
             conversation_history = conversation_history[:-1]
     question = _resolve_contextual_followup(original_question, conversation_history)
+
+    # Enforced here as well as in the API so the standalone UI cannot bypass it.
+    if asks_about_self(question):
+        response = self_reference_response()
+        response["metrics"]["latency_sec"] = round(time.time() - start_time, 2)
+        return response
 
     # Fast configuration check: If System 1 is enabled, key cannot be missing or blank
     if system1_enabled:
@@ -1077,7 +1109,19 @@ def answer_question(
         valid_keys = [k for k, _ in dated_chunks if k]
         if valid_keys:
             max_key = max(valid_keys)
-            relevant_chunks = [c for k, c in dated_chunks if k == max_key or not k]
+
+            def _upload_key(chunk):
+                meta = chunk.get("metadata", {})
+                return meta.get("document_id") or meta.get("document_name")
+
+            # An undated chunk may be kept only when it belongs to an upload
+            # that has a chunk with the latest date; otherwise an older
+            # report's undated page would be presented as the latest result.
+            latest_uploads = {_upload_key(c) for k, c in dated_chunks if k == max_key}
+            relevant_chunks = [
+                c for k, c in dated_chunks
+                if k == max_key or (not k and _upload_key(c) in latest_uploads)
+            ]
 
     # ─────────────────────────────────────────────────────────────────────────
     # SYSTEM 1 EVIDENCE-SUFFICIENCY DECISION GATE
@@ -1250,9 +1294,12 @@ def answer_question(
             "medical_entities": structured_response.medical_entities,
             "requires_doctor_review": structured_response.requires_doctor_review,
         }
-    except Exception:
+    except Exception as exc:
+        # A rejected key fails the plain call too: do not pay for a second request.
+        if is_provider_auth_error(exc):
+            raise
         response = chat.invoke(messages)
-        answer_text = response.content
+        answer_text = message_text(response.content)
         structured_data = {"confidence": "unknown", "medical_entities": [], "requires_doctor_review": True}
 
     # Numbers the model states must come from the evidence it was given.

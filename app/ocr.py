@@ -1,7 +1,11 @@
+import io
+import logging
+
 import pytesseract
 from PIL import Image
-import io
 from app.config import TESSERACT_CMD
+
+logger = logging.getLogger("healthrag.ocr")
 
 # Configure Tesseract path for Windows
 pytesseract.pytesseract.tesseract_cmd = TESSERACT_CMD
@@ -21,5 +25,7 @@ def extract_text_from_image(image_bytes: bytes) -> str:
         text = pytesseract.image_to_string(image)
         return text.strip()
     except Exception as e:
-        print(f"OCR Error: {e}")
+        # Logged (not printed) so a missing Tesseract binary shows up in
+        # deployment logs. The message names the failure, never page text.
+        logger.warning("OCR failed (%s): %s", type(e).__name__, e)
         return ""

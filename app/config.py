@@ -48,6 +48,10 @@ if CHUNK_OVERLAP >= CHUNK_SIZE:
 # Retrieval Config
 TOP_K = _int_env("TOP_K", 4)
 
+# Load the embedding model in the background when the API starts, so the first
+# upload or question does not wait for it (and hit a client timeout).
+WARMUP_EMBEDDINGS = os.getenv("WARMUP_EMBEDDINGS", "true").strip().lower() == "true"
+
 # OCR Config
 OCR_ENABLED = os.getenv("OCR_ENABLED", "true").strip().lower() == "true"
 TESSERACT_CMD = os.getenv("TESSERACT_CMD", "tesseract")
