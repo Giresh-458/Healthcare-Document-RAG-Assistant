@@ -265,7 +265,10 @@ def test_malformed_authorization_headers_are_rejected(client, header):
 
 def test_health_and_auth_config_stay_public(client):
     assert client.get("/health").status_code == 200
-    assert client.get("/auth/config").json() == {"auth_enabled": True, "registration_enabled": False}
+    assert client.get("/auth/config").json() == {
+        "auth_enabled": True, "registration_enabled": False, "local_login_enabled": True,
+        "oidc_enabled": False, "oidc_provider_name": config.OIDC_PROVIDER_NAME,
+    }
 
 
 def test_login_success_and_failure(client):
@@ -336,7 +339,10 @@ def test_password_change_via_api(client):
 def test_auth_endpoints_are_404_when_authentication_is_disabled(client, monkeypatch):
     monkeypatch.setattr(config, "AUTH_ENABLED", False)
     assert _login(client).status_code == 404
-    assert client.get("/auth/config").json() == {"auth_enabled": False, "registration_enabled": False}
+    assert client.get("/auth/config").json() == {
+        "auth_enabled": False, "registration_enabled": False, "local_login_enabled": False,
+        "oidc_enabled": False, "oidc_provider_name": config.OIDC_PROVIDER_NAME,
+    }
 
 
 # ── per-user ownership ───────────────────────────────────────────────────────

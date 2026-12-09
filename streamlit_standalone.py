@@ -6,7 +6,7 @@ import base64
 import time
 
 # Import our backend logic directly instead of using requests!
-from app import auth, config
+from app import auth, config, oidc
 from app.config import METRICS_DIR, RETENTION_DAYS, configure_logging
 from app.pdf_processor import PDF_MAGIC, process_pdf, sanitize_filename
 from app.rate_limit import limiter
@@ -94,14 +94,46 @@ if config.AUTH_ENABLED:
             return str(exc)
         return None
 
+    def _sso_logged_in():
+        try:
+            return bool(st.user.is_logged_in)
+        except Exception:
+            return False
+
+    def _exchange_sso():
+        """Map the verified SSO session to a local account. Returns an error message or None."""
+        try:
+            user = oidc.provision_user(oidc.claims_from_streamlit_user(st.user))
+        except auth.AuthError as exc:
+            return str(exc)
+        st.session_state.auth_user = user
+        st.session_state.auth_expires_at = time.time() + auth.token_lifetime_seconds()
+        st.session_state.auth_via_sso = True
+        st.session_state.pop("auth_notice", None)
+        return None
+
     if st.session_state.get("auth_user") and time.time() >= st.session_state.get("auth_expires_at", 0):
         st.session_state.pop("auth_user", None)
         st.session_state["auth_notice"] = "Your session expired. Please sign in again."
+    if not st.session_state.get("auth_user") and config.OIDC_ENABLED and _sso_logged_in():
+        # A refusal is remembered so reruns do not repeat the check.
+        if "sso_error" not in st.session_state:
+            st.session_state["sso_error"] = _exchange_sso()
+        if st.session_state["sso_error"]:
+            render_sign_in(_sign_in, None, notice=st.session_state["sso_error"], local_login=False)
+            if st.button("Sign out", use_container_width=True):
+                st.session_state.pop("sso_error", None)
+                st.logout()
+            st.stop()
+        st.session_state.pop("sso_error", None)
     if not st.session_state.get("auth_user"):
         render_sign_in(
             _sign_in,
-            _create_account if config.ALLOW_REGISTRATION else None,
+            _create_account if (config.ALLOW_REGISTRATION and config.LOCAL_LOGIN_ENABLED) else None,
             notice=st.session_state.get("auth_notice"),
+            sso_label=config.OIDC_PROVIDER_NAME if config.OIDC_ENABLED else None,
+            sso_login=st.login if config.OIDC_ENABLED else None,
+            local_login=config.LOCAL_LOGIN_ENABLED,
         )
         st.stop()
     # The account, not a random browser ID, owns the documents.
@@ -156,9 +188,13 @@ with st.sidebar:
     if config.AUTH_ENABLED:
         st.caption(f"Signed in as **{st.session_state.auth_user.username}**")
         if st.button("Sign out", use_container_width=True):
-            for key in ("auth_user", "auth_expires_at", "messages"):
+            via_sso = st.session_state.get("auth_via_sso")
+            for key in ("auth_user", "auth_expires_at", "auth_via_sso", "sso_error", "messages"):
                 st.session_state.pop(key, None)
-            st.rerun()
+            if via_sso:
+                st.logout()  # also ends the identity-provider session, or the next run would sign straight back in
+            else:
+                st.rerun()
     col_help, col_bug = st.columns(2)
     with col_help:
         if st.button("❓ FAQ / Help", use_container_width=True, help="Open FAQ, API key setup instructions, free tier comparison, and troubleshooting"):

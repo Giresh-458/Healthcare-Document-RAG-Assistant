@@ -52,6 +52,73 @@ Caddy handles certificates; `deploy/Caddyfile` is the whole configuration.
 
 HSTS is sent with a one-year lifetime. Once a name has been served over HTTPS, browsers will refuse plain HTTP for it for that long, so do not test with a domain you still need over HTTP.
 
+## Single sign-on (OpenID Connect)
+
+Let people sign in with your organisation's identity provider instead of a local password. Local accounts keep working side by side unless you set `LOCAL_LOGIN_ENABLED=false`.
+
+### 1. Register the app with your provider
+
+Create an OpenID Connect **web application** (authorization code flow) and register this exact redirect URI: `https://<DOMAIN>/oauth2callback`. Note the client ID and client secret. Then:
+
+| Provider | `OIDC_ISSUER` | Notes |
+|---|---|---|
+| Microsoft Entra ID | `https://login.microsoftonline.com/<tenant-id>/v2.0` | Use your tenant ID, not `common`, or the issuer will not match. Entra does not send `email_verified`: for a single-tenant app set `OIDC_REQUIRE_EMAIL_VERIFIED=false`, and make sure the `email` claim is enabled for the app. |
+| Google | `https://accounts.google.com` | Any Google account can authenticate, so you **must** set `OIDC_ALLOWED_EMAIL_DOMAINS` or `OIDC_ALLOWED_EMAILS`. Google sends `email_verified`. |
+| Okta | `https://<org>.okta.com` or `https://<org>.okta.com/oauth2/default` | Use exactly the issuer shown in the authorization server's metadata. |
+| Keycloak | `https://<host>/realms/<realm>` | |
+
+Any provider that publishes `<issuer>/.well-known/openid-configuration` and puts the same `iss` in its ID tokens works.
+
+### 2. Configure
+
+In `.env` (Compose passes it to the app):
+
+```
+OIDC_ENABLED=true
+OIDC_PROVIDER_NAME=Contoso SSO
+OIDC_ISSUER=https://login.microsoftonline.com/<tenant-id>/v2.0
+OIDC_CLIENT_ID=...
+OIDC_CLIENT_SECRET=...
+OIDC_REDIRECT_URI=https://healthrag.example.org/oauth2callback
+OIDC_COOKIE_SECRET=<openssl rand -hex 32>
+OIDC_ALLOWED_EMAIL_DOMAINS=contoso.com
+```
+
+The app refuses to start when a required setting is missing or unsafe (issuer not https, redirect URI not ending in `/oauth2callback`, cookie secret under 32 characters). `docker compose up -d` and `python run.py` write Streamlit's `[auth]` settings to `<DATA_DIR>/.streamlit-secrets.toml` (owner-only) and point Streamlit at it. If you start Streamlit yourself (`streamlit run ...`) or deploy on Streamlit Community Cloud, generate the section with `python -m app.oidc secrets` and put it in `.streamlit/secrets.toml` (or the Cloud secrets editor), and set the `OIDC_*` variables as well.
+
+### 3. Who is let in
+
+Authenticating at the provider only proves who someone is; this deployment decides who may use it. Every sign-in must pass all of these:
+
+1. The ID token's `iss` equals `OIDC_ISSUER`, and it carries a subject.
+2. The email is verified by the provider (`OIDC_REQUIRE_EMAIL_VERIFIED`).
+3. The email address is listed in `OIDC_ALLOWED_EMAILS`, or its domain is **exactly** one of `OIDC_ALLOWED_EMAIL_DOMAINS` (`alice@corp.example.evil.com` does not match `corp.example`, nor does a subdomain).
+4. Or you set `OIDC_ALLOW_ANY_USER=true`, which admits everyone the provider authenticates. Do that only if the provider itself is restricted to your organisation.
+
+With no list and no `OIDC_ALLOW_ANY_USER`, nobody is admitted. Refusals show the user a reason and are written to the audit log (`sso_denied`).
+
+The first successful sign-in creates a local account named after the email address and links it to the provider's issuer and subject. It is **never** matched to an existing account by email, so owning an address at the provider does not hand over a local account of the same name (a clash gets a `-sso` suffix). SSO accounts have no password. Users and their documents are the same objects as for local accounts: disable one with `python -m app.auth disable-user NAME`.
+
+### 4. How it works, and what is trusted
+
+```
+browser ─▶ Streamlit ◀──▶ identity provider      (authorization code + PKCE, state, nonce; ID token validated by Streamlit)
+              │
+              └─ POST /auth/oidc/exchange  (API, loopback)  ─▶ access token for the same API as local sign-in
+```
+
+- Streamlit validates the provider's tokens and keeps a signed sign-in cookie. The API cannot see the ID token, so the UI passes the verified claims to `/auth/oidc/exchange` together with a **service secret** derived from `AUTH_SECRET_KEY`. Without that secret the endpoint answers 401 and mints nothing. The API applies the allow-list itself, so a bug in the UI cannot widen it.
+- The service secret proves the caller is this deployment's own UI. **Keep the API private** (Compose does: it listens on the container's loopback) and keep `AUTH_SECRET_KEY` secret and identical for the UI and the API. Anyone who holds the secret and can reach the API can sign in as any identity the allow-list admits.
+- Signing out also ends the Streamlit sign-in cookie, so the next visit does not sign straight back in. It does not end the session at the provider (they may still be signed in there).
+- API access tokens last `AUTH_TOKEN_TTL_HOURS` (8). While the provider session cookie is valid, the UI silently gets a new one, so SSO users are re-checked against the allow-list and the disabled flag at every token renewal, not continuously. To remove someone right away: disable the account (`disable-user`), which also invalidates their current token, and remove them from the provider or the allow-list.
+- Changes at the provider (name, email) do not rename the local account; the identity is the issuer plus subject.
+
+### 5. Limits
+
+- One provider per deployment, no group or role claims (access is by email or domain), and no MFA of its own: require MFA at the provider.
+- `LOCAL_LOGIN_ENABLED=false` removes the password path, so a provider outage or a wrong allow-list locks everyone out. Keep one local administrator until SSO has been proven, or be ready to edit `.env` on the host.
+- Moving the app to a new hostname means registering a new redirect URI and changing `OIDC_REDIRECT_URI`.
+
 ## Real client addresses and rate limiting
 
 The API's login limit (`RATE_LIMIT_LOGIN_PER_IP`) needs the visitor's address. Without help the API sees the Streamlit server (`127.0.0.1`) for everyone, and the limit becomes one shared bucket. The chain is:

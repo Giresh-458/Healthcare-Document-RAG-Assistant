@@ -103,6 +103,58 @@ RATE_LIMIT_LOGIN_GLOBAL = _int_env("RATE_LIMIT_LOGIN_GLOBAL", 200, minimum=0)
 if AUTH_SECRET_KEY and len(AUTH_SECRET_KEY) < 32:
     raise RuntimeError("AUTH_SECRET_KEY must be at least 32 characters")
 
+# ── Single sign-on (OpenID Connect) ────────────────────────────────────────
+def _csv_env(name: str) -> tuple:
+    return tuple(item.strip().lower() for item in os.getenv(name, "").split(",") if item.strip())
+
+
+# Sign in through an existing identity provider (Microsoft Entra ID, Google,
+# Okta, Keycloak, ...) instead of, or besides, local passwords.
+OIDC_ENABLED = _bool_env("OIDC_ENABLED", False)
+OIDC_PROVIDER_NAME = os.getenv("OIDC_PROVIDER_NAME", "").strip() or "SSO"
+# The issuer URL; discovery is read from <issuer>/.well-known/openid-configuration
+# and the token's `iss` claim must equal it.
+OIDC_ISSUER = os.getenv("OIDC_ISSUER", "").strip().rstrip("/")
+OIDC_CLIENT_ID = os.getenv("OIDC_CLIENT_ID", "").strip()
+OIDC_CLIENT_SECRET = os.getenv("OIDC_CLIENT_SECRET", "").strip()
+# Must be https://<your host>/oauth2callback (http only for localhost).
+OIDC_REDIRECT_URI = os.getenv("OIDC_REDIRECT_URI", "").strip()
+# Signs the sign-in cookie (32+ random characters).
+OIDC_COOKIE_SECRET = os.getenv("OIDC_COOKIE_SECRET", "").strip()
+OIDC_SCOPES = os.getenv("OIDC_SCOPES", "openid email profile").strip()
+# Who may sign in. Fail closed: with none of these set, nobody is let in.
+OIDC_ALLOWED_EMAIL_DOMAINS = _csv_env("OIDC_ALLOWED_EMAIL_DOMAINS")
+OIDC_ALLOWED_EMAILS = _csv_env("OIDC_ALLOWED_EMAILS")
+# Explicitly allow every account the identity provider can authenticate. Only
+# safe when the provider itself is restricted to your organisation.
+OIDC_ALLOW_ANY_USER = _bool_env("OIDC_ALLOW_ANY_USER", False)
+# Some providers (Microsoft Entra ID) do not send email_verified.
+OIDC_REQUIRE_EMAIL_VERIFIED = _bool_env("OIDC_REQUIRE_EMAIL_VERIFIED", True)
+# false: password sign-in and registration are refused; SSO is the only way in.
+LOCAL_LOGIN_ENABLED = _bool_env("LOCAL_LOGIN_ENABLED", True)
+
+if OIDC_ENABLED:
+    if not AUTH_ENABLED:
+        raise RuntimeError("OIDC_ENABLED requires AUTH_ENABLED=true")
+    _missing = [
+        name for name, value in (
+            ("OIDC_ISSUER", OIDC_ISSUER), ("OIDC_CLIENT_ID", OIDC_CLIENT_ID),
+            ("OIDC_CLIENT_SECRET", OIDC_CLIENT_SECRET), ("OIDC_REDIRECT_URI", OIDC_REDIRECT_URI),
+            ("OIDC_COOKIE_SECRET", OIDC_COOKIE_SECRET),
+        ) if not value
+    ]
+    if _missing:
+        raise RuntimeError("OIDC_ENABLED is true but these settings are missing: " + ", ".join(_missing))
+    if not OIDC_ISSUER.startswith("https://") and not OIDC_ISSUER.startswith("http://localhost") and not OIDC_ISSUER.startswith("http://127.0.0.1"):
+        raise RuntimeError("OIDC_ISSUER must be an https:// URL")
+    if not OIDC_REDIRECT_URI.endswith("/oauth2callback"):
+        raise RuntimeError("OIDC_REDIRECT_URI must end with /oauth2callback")
+    if len(OIDC_COOKIE_SECRET) < 32:
+        raise RuntimeError("OIDC_COOKIE_SECRET must be at least 32 characters")
+if AUTH_ENABLED and not OIDC_ENABLED and not LOCAL_LOGIN_ENABLED:
+    # Would leave nobody able to sign in.
+    raise RuntimeError("LOCAL_LOGIN_ENABLED=false requires OIDC_ENABLED=true")
+
 # Logging
 LOG_LEVEL = os.getenv("LOG_LEVEL", "INFO").strip().upper()
 

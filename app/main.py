@@ -23,7 +23,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field, field_validator
 from starlette.concurrency import run_in_threadpool
 
-from app import auth, config
+from app import auth, config, oidc
 from app.config import METRICS_DIR, configure_logging
 from app.llm_errors import is_provider_auth_error
 from app.pdf_processor import process_pdf
@@ -273,7 +273,7 @@ def _owner_key(user: Optional[auth.User], session_id: Optional[str]) -> str:
 
 def _audit(event: str, user: Optional[auth.User], **fields) -> None:
     """One line per security-relevant action: who, what, which document. Never content."""
-    who = user.id if user is not None else "legacy-session"
+    who = user.id if user is not None else ("anonymous" if config.AUTH_ENABLED else "legacy-session")
     extras = " ".join(f"{key}={value}" for key, value in fields.items())
     audit_logger.info("%s user=%s %s", event, who, extras.strip())
 
@@ -320,6 +320,11 @@ def _require_auth_enabled() -> None:
         raise HTTPException(status_code=404, detail="Authentication is disabled")
 
 
+def _require_local_login() -> None:
+    if not config.LOCAL_LOGIN_ENABLED:
+        raise HTTPException(status_code=403, detail="Password sign-in is disabled. Use single sign-on.")
+
+
 def _login_rate_limit(request: Request, scope: str) -> None:
     _enforce_rate_limit(scope, _client_ip(request), config.RATE_LIMIT_LOGIN_PER_IP, config.RATE_LIMIT_LOGIN_GLOBAL)
 
@@ -329,13 +334,17 @@ def auth_config():
     """What the UI needs to know before showing a sign-in form (public)."""
     return {
         "auth_enabled": config.AUTH_ENABLED,
-        "registration_enabled": config.AUTH_ENABLED and config.ALLOW_REGISTRATION,
+        "registration_enabled": config.AUTH_ENABLED and config.LOCAL_LOGIN_ENABLED and config.ALLOW_REGISTRATION,
+        "local_login_enabled": config.AUTH_ENABLED and config.LOCAL_LOGIN_ENABLED,
+        "oidc_enabled": config.AUTH_ENABLED and config.OIDC_ENABLED,
+        "oidc_provider_name": config.OIDC_PROVIDER_NAME,
     }
 
 
 @app.post("/auth/login")
 def login(credentials: Credentials, request: Request):
     _require_auth_enabled()
+    _require_local_login()
     _login_rate_limit(request, "login")
     try:
         user = auth.authenticate(credentials.username, credentials.password)
@@ -353,6 +362,7 @@ def login(credentials: Credentials, request: Request):
 @app.post("/auth/register", status_code=201)
 def register(credentials: Credentials, request: Request):
     _require_auth_enabled()
+    _require_local_login()
     if not config.ALLOW_REGISTRATION:
         raise HTTPException(status_code=403, detail="Registration is disabled. Ask an administrator for an account.")
     _login_rate_limit(request, "register")
@@ -364,6 +374,47 @@ def register(credentials: Credentials, request: Request):
         raise HTTPException(status_code=422, detail=str(exc))
     _audit("register", user, ip=_client_ip(request))
     return {"username": user.username}
+
+
+class OidcIdentity(BaseModel):
+    """Claims of an identity-provider session that the Streamlit server has already verified."""
+    issuer: str = Field(default="", max_length=512)
+    subject: str = Field(default="", max_length=512)
+    email: str = Field(default="", max_length=320)
+    email_verified: bool = False
+    name: str = Field(default="", max_length=256)
+
+
+@app.post("/auth/oidc/exchange", dependencies=[Depends(require_app_token)])
+def oidc_exchange(
+    identity: OidcIdentity,
+    request: Request,
+    x_service_auth: Optional[str] = Header(default=None),
+):
+    """Turn a single sign-on identity into an API access token.
+
+    Streamlit validates the user's ID token with the identity provider; the API
+    trusts that only when the caller proves it is this deployment's own UI by
+    presenting the service secret. Never publish this endpoint to the internet
+    (Compose keeps the whole API private); the allow-list below still applies.
+    """
+    _require_auth_enabled()
+    if not config.OIDC_ENABLED:
+        raise HTTPException(status_code=404, detail="Single sign-on is not enabled")
+    if not auth.verify_service_secret(x_service_auth or ""):
+        _audit("sso_exchange_rejected", None, ip=_client_ip(request))
+        raise HTTPException(status_code=401, detail="Invalid service credentials")
+    _login_rate_limit(request, "sso")
+    try:
+        user = oidc.provision_user(identity.model_dump())
+    except oidc.SsoDenied as exc:
+        _audit("sso_denied", None, ip=_client_ip(request), reason=str(exc)[:60].replace(" ", "_"))
+        raise HTTPException(status_code=403, detail=str(exc))
+    except auth.InvalidCredentials as exc:
+        _audit("sso_denied", None, ip=_client_ip(request), reason="disabled")
+        raise HTTPException(status_code=403, detail=str(exc))
+    _audit("sso_login", user, ip=_client_ip(request))
+    return _token_response(user)
 
 
 @app.get("/auth/me")

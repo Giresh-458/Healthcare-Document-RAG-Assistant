@@ -8,6 +8,10 @@
 - A user's documents are keyed by ``User.owner_key`` (derived from a random user
   ID), so the owner is decided by the server and never by the client.
 
+- Users created through single sign-on (app/oidc.py) have no password: their
+  stored hash is the marker below, which can never verify. They are linked to
+  the identity provider by (issuer, subject), never by email address.
+
 Create the first user with ``python -m app.auth create-user NAME`` or with the
 AUTH_BOOTSTRAP_USERNAME / AUTH_BOOTSTRAP_PASSWORD variables.
 """
@@ -36,6 +40,9 @@ _SCRYPT_N, _SCRYPT_R, _SCRYPT_P = 2 ** 15, 8, 1
 _SCRYPT_MAXMEM = 2 ** 27
 _MAX_PASSWORD_CHARS = 256  # bounds the work an attacker can force per request
 _USERNAME_RE = re.compile(r"^[A-Za-z0-9_.@-]{3,64}$")
+# Stored in place of a password hash for single sign-on users. It is not a valid
+# scrypt string, so verify_password() is always False for it.
+SSO_NO_PASSWORD = "!"
 
 
 class AuthError(Exception):
@@ -137,6 +144,14 @@ def _connect() -> sqlite3.Connection:
         " locked_until INTEGER NOT NULL DEFAULT 0,"
         " disabled INTEGER NOT NULL DEFAULT 0)"
     )
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS oidc_identities ("
+        " issuer TEXT NOT NULL,"
+        " subject TEXT NOT NULL,"
+        " user_id TEXT NOT NULL REFERENCES users(id),"
+        " created_at INTEGER NOT NULL,"
+        " PRIMARY KEY (issuer, subject))"
+    )
     return conn
 
 
@@ -202,7 +217,8 @@ def authenticate(username: str, password: str, now: Optional[float] = None) -> U
         raise InvalidCredentials("Invalid username or password.")
     with _LOCK, _connect() as conn:
         row = conn.execute("SELECT * FROM users WHERE username_key=?", (key,)).fetchone()
-    if row is None or row["disabled"]:
+    if row is None or row["disabled"] or row["password_hash"] == SSO_NO_PASSWORD:
+        # Unknown, disabled and password-less (SSO) accounts all look the same.
         verify_password(password, _dummy_hash())
         raise InvalidCredentials("Invalid username or password.")
     if row["locked_until"] > now:
@@ -246,6 +262,61 @@ def change_password(user: User, current_password: str, new_password: str) -> Non
         ).rowcount
     if not changed:
         raise InvalidCredentials("Current password is incorrect.")
+
+
+def _unique_username(conn: sqlite3.Connection, hint: str, subject: str) -> str:
+    """A free username derived from ``hint``; never an existing account's name."""
+    base = re.sub(r"[^A-Za-z0-9_.@-]", "_", (hint or "").strip())[:56]
+    if len(base) < 3:
+        base = "sso-" + hashlib.sha256(subject.encode("utf-8")).hexdigest()[:10]
+    candidate, counter = base, 1
+    while conn.execute("SELECT 1 FROM users WHERE username_key=?", (candidate.casefold(),)).fetchone():
+        counter += 1
+        candidate = f"{base}-sso" if counter == 2 else f"{base}-sso{counter - 1}"
+    return candidate
+
+
+def find_or_create_oidc_user(issuer: str, subject: str, username_hint: str = "") -> User:
+    """The local user linked to this identity-provider account, created on first sign-in.
+
+    The link is the (issuer, subject) pair. An email address is only used to
+    suggest a username: it is never matched to an existing account, because
+    that would let anyone who controls an address at the provider take over a
+    local account with the same name.
+    """
+    with _LOCK, _connect() as conn:
+        row = conn.execute(
+            "SELECT u.* FROM oidc_identities i JOIN users u ON u.id = i.user_id WHERE i.issuer=? AND i.subject=?",
+            (issuer, subject),
+        ).fetchone()
+        if row is not None:
+            if row["disabled"]:
+                raise InvalidCredentials("This account is disabled.")
+            return User(id=row["id"], username=row["username"])
+        user_id = uuid.uuid4().hex
+        username = _unique_username(conn, username_hint, subject)
+        conn.execute(
+            "INSERT INTO users (id, username, username_key, password_hash, created_at) VALUES (?,?,?,?,?)",
+            (user_id, username, username.casefold(), SSO_NO_PASSWORD, int(time.time())),
+        )
+        conn.execute(
+            "INSERT INTO oidc_identities (issuer, subject, user_id, created_at) VALUES (?,?,?,?)",
+            (issuer, subject, user_id, int(time.time())),
+        )
+    return User(id=user_id, username=username)
+
+
+def service_secret() -> str:
+    """Proves a request to /auth/oidc/exchange comes from this deployment's own UI.
+
+    Derived from the token signing key, so the UI and the API (which share it in
+    the container) agree without another setting to manage.
+    """
+    return hmac.new(_secret(), b"healthrag-oidc-exchange-v1", hashlib.sha256).hexdigest()
+
+
+def verify_service_secret(candidate: str) -> bool:
+    return hmac.compare_digest((candidate or "").encode("utf-8"), service_secret().encode("utf-8"))
 
 
 def ensure_bootstrap_user() -> Optional[User]:

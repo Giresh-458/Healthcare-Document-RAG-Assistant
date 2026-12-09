@@ -10,6 +10,7 @@ from dotenv import load_dotenv
 from app.faq_content import show_faq_dialog
 from app.bug_report import show_bug_report_dialog
 from app.system1 import SYSTEM1_PROVIDERS
+from app import auth as auth_store, oidc
 from app.proxy import forwarded_client_ip
 from app.ui_auth import render_sign_in
 
@@ -125,17 +126,66 @@ def _create_account(username, password):
         return "Could not create the account."
 
 
+def _sso_logged_in():
+    """Whether Streamlit holds a verified identity-provider session for this browser."""
+    try:
+        return bool(st.user.is_logged_in)
+    except Exception:
+        return False
+
+
+def _exchange_sso():
+    """Trade the verified SSO session for an API token. Returns an error message or None."""
+    try:
+        res = requests.post(
+            f"{API_URL}/auth/oidc/exchange",
+            json=oidc.claims_from_streamlit_user(st.user),
+            headers={**_gate_headers(), "X-Service-Auth": auth_store.service_secret()},
+            timeout=20,
+        )
+    except requests.RequestException:
+        return "Could not reach the backend. Please try again."
+    if res.status_code != 200:
+        try:
+            return str(res.json().get("detail", "Single sign-on failed."))
+        except ValueError:
+            return "Single sign-on failed."
+    data = res.json()
+    st.session_state.auth_token = data["access_token"]
+    st.session_state.auth_username = data["username"]
+    st.session_state.auth_expires_at = time.time() + max(60, int(data["expires_in"]) - 30)
+    st.session_state.auth_via_sso = True
+    st.session_state.pop("auth_notice", None)
+    return None
+
+
 _auth_config = _fetch_auth_config() or {}
 AUTH_ENABLED = bool(_auth_config.get("auth_enabled"))
+_OIDC_ON = AUTH_ENABLED and bool(_auth_config.get("oidc_enabled"))
 if AUTH_ENABLED:
     if st.session_state.get("auth_token") and time.time() >= st.session_state.get("auth_expires_at", 0):
         st.session_state.pop("auth_token", None)
         st.session_state["auth_notice"] = "Your session expired. Please sign in again."
+    if not st.session_state.get("auth_token") and _OIDC_ON and _sso_logged_in():
+        # The identity provider already vouched for this browser. A refusal is
+        # remembered, so reruns do not keep calling the API (and its rate limit).
+        if "sso_error" not in st.session_state:
+            st.session_state["sso_error"] = _exchange_sso()
+        if st.session_state["sso_error"]:
+            render_sign_in(_sign_in, None, notice=st.session_state["sso_error"], local_login=False)
+            if st.button("Sign out", use_container_width=True):
+                st.session_state.pop("sso_error", None)
+                st.logout()
+            st.stop()
+        st.session_state.pop("sso_error", None)
     if not st.session_state.get("auth_token"):
         render_sign_in(
             _sign_in,
             _create_account if _auth_config.get("registration_enabled") else None,
             notice=st.session_state.get("auth_notice"),
+            sso_label=_auth_config.get("oidc_provider_name") if _OIDC_ON else None,
+            sso_login=st.login if _OIDC_ON else None,
+            local_login=bool(_auth_config.get("local_login_enabled", True)),
         )
         st.stop()
 
@@ -308,9 +358,13 @@ with st.sidebar:
     if AUTH_ENABLED:
         st.caption(f"Signed in as **{st.session_state.get('auth_username', '')}**")
         if st.button("Sign out", use_container_width=True):
-            for key in ("auth_token", "auth_username", "auth_expires_at", "messages"):
+            via_sso = st.session_state.get("auth_via_sso")
+            for key in ("auth_token", "auth_username", "auth_expires_at", "auth_via_sso", "sso_error", "messages"):
                 st.session_state.pop(key, None)
-            st.rerun()
+            if via_sso:
+                st.logout()  # also ends the identity-provider session, or the next run would sign straight back in
+            else:
+                st.rerun()
     col_help, col_bug = st.columns(2)
     with col_help:
         if st.button("❓ FAQ / Help", use_container_width=True, help="Open FAQ, API key setup instructions, free tier comparison, and troubleshooting"):

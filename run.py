@@ -35,6 +35,22 @@ def _wait_for_backend(url: str, proc: subprocess.Popen, timeout: float) -> bool:
     return False
 
 
+def _prepare_sso_secrets() -> None:
+    """Give Streamlit its [auth] settings, built from the OIDC_* variables.
+
+    The file is written into the data directory (mode 600) and registered with
+    STREAMLIT_SECRETS_FILES. A deployment that already sets that variable, or
+    keeps its own .streamlit/secrets.toml with an [auth] section, is left alone.
+    """
+    from app import config, oidc
+
+    if not config.OIDC_ENABLED or os.environ.get("STREAMLIT_SECRETS_FILES"):
+        return
+    path = oidc.write_streamlit_secrets(os.path.join(config.DATA_DIR, ".streamlit-secrets.toml"))
+    os.environ["STREAMLIT_SECRETS_FILES"] = path
+    print(f"[INFO] Single sign-on enabled ({config.OIDC_ISSUER}); Streamlit auth settings written to {path}", flush=True)
+
+
 def _handle_sigterm(signum, frame):
     # Container runtimes send SIGTERM; unwind through `finally` to stop children.
     raise SystemExit(0)
@@ -51,6 +67,7 @@ def main():
     os.environ.setdefault("API_URL", f"http://127.0.0.1:{backend_port}")
 
     print("[INFO] Starting Healthcare Document RAG Assistant...", flush=True)
+    _prepare_sso_secrets()
     print(f"[INFO] Starting FastAPI backend on http://{backend_host}:{backend_port}...", flush=True)
     backend = subprocess.Popen(
         [
