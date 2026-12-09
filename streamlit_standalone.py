@@ -3,9 +3,10 @@ import os
 import uuid
 import html
 import base64
+import time
 
 # Import our backend logic directly instead of using requests!
-from app import config
+from app import auth, config
 from app.config import METRICS_DIR, RETENTION_DAYS, configure_logging
 from app.pdf_processor import PDF_MAGIC, process_pdf, sanitize_filename
 from app.rate_limit import limiter
@@ -16,6 +17,7 @@ from app.rag import answer_question
 from app.system1 import get_system1_adapter
 from app.faq_content import show_faq_dialog
 from app.bug_report import show_bug_report_dialog
+from app.ui_auth import render_sign_in
 
 configure_logging()
 
@@ -55,6 +57,55 @@ st.set_page_config(
     layout="wide",
     initial_sidebar_state="expanded"
 )
+
+# ──────────────────────── AUTHENTICATION GATE ────────────────────────
+# Runs the same accounts as the API in-process. A signed-in user's documents are
+# keyed by their account, so signing in as someone else shows different data.
+if config.AUTH_ENABLED:
+    @st.cache_resource
+    def _bootstrap_users() -> bool:
+        auth.ensure_bootstrap_user()
+        return True
+
+    _bootstrap_users()
+
+    def _sign_in(username, password):
+        retry = limiter.check_session_and_global(
+            "login", st.session_state.session_id, config.RATE_LIMIT_LOGIN_PER_IP, config.RATE_LIMIT_LOGIN_GLOBAL
+        )
+        if retry is not None:
+            return f"Too many sign-in attempts. Please retry in {retry} seconds."
+        try:
+            user = auth.authenticate(username, password)
+        except auth.AccountLocked as exc:
+            return str(exc)
+        except auth.InvalidCredentials:
+            return "Invalid username or password."
+        st.session_state.auth_user = user
+        st.session_state.auth_expires_at = time.time() + auth.token_lifetime_seconds()
+        st.session_state.messages = []
+        st.session_state.pop("auth_notice", None)
+        return None
+
+    def _create_account(username, password):
+        try:
+            auth.create_user(username, password)
+        except auth.AuthError as exc:
+            return str(exc)
+        return None
+
+    if st.session_state.get("auth_user") and time.time() >= st.session_state.get("auth_expires_at", 0):
+        st.session_state.pop("auth_user", None)
+        st.session_state["auth_notice"] = "Your session expired. Please sign in again."
+    if not st.session_state.get("auth_user"):
+        render_sign_in(
+            _sign_in,
+            _create_account if config.ALLOW_REGISTRATION else None,
+            notice=st.session_state.get("auth_notice"),
+        )
+        st.stop()
+    # The account, not a random browser ID, owns the documents.
+    st.session_state.session_id = st.session_state.auth_user.owner_key
 
 # ──────────────────────── CUSTOM CSS ────────────────────────
 st.markdown("""
@@ -102,6 +153,12 @@ st.markdown("""
 
 # ──────────────────────── SIDEBAR ────────────────────────
 with st.sidebar:
+    if config.AUTH_ENABLED:
+        st.caption(f"Signed in as **{st.session_state.auth_user.username}**")
+        if st.button("Sign out", use_container_width=True):
+            for key in ("auth_user", "auth_expires_at", "messages"):
+                st.session_state.pop(key, None)
+            st.rerun()
     col_help, col_bug = st.columns(2)
     with col_help:
         if st.button("❓ FAQ / Help", use_container_width=True, help="Open FAQ, API key setup instructions, free tier comparison, and troubleshooting"):

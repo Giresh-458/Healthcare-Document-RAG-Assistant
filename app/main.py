@@ -1,7 +1,10 @@
 """FastAPI endpoints for the local healthcare-document RAG demo.
 
-Session IDs are isolation labels, not authentication. Configure APP_API_TOKEN
-for a shared-token deployment gate and keep this service on a trusted network.
+With AUTH_ENABLED (the default) every data endpoint requires a signed-in user
+(Authorization: Bearer <token> from POST /auth/login) and documents belong to
+that user. With AUTH_ENABLED=false the legacy mode applies: session IDs are
+client-chosen isolation labels, not authentication, and APP_API_TOKEN is an
+optional shared gate for trusted networks only.
 """
 import hashlib
 import hmac
@@ -15,12 +18,12 @@ from contextlib import asynccontextmanager
 from typing import Dict, List, Literal, Optional
 
 from fastapi import Depends, FastAPI, File, Form, Header, HTTPException, Request, UploadFile
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, JSONResponse
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field, field_validator
 from starlette.concurrency import run_in_threadpool
 
-from app import config
+from app import auth, config
 from app.config import METRICS_DIR, configure_logging
 from app.llm_errors import is_provider_auth_error
 from app.pdf_processor import process_pdf
@@ -69,6 +72,11 @@ def _warm_embeddings() -> None:
 async def lifespan(_app: FastAPI):
     if config.WARMUP_EMBEDDINGS:
         threading.Thread(target=_warm_embeddings, name="embedding-warmup", daemon=True).start()
+    if config.AUTH_ENABLED:
+        try:
+            auth.ensure_bootstrap_user()
+        except auth.AuthError as exc:
+            logger.error("Could not create the bootstrap user: %s", exc)
     stop = threading.Event()
     worker = None
     if config.RETENTION_DAYS > 0:
@@ -116,9 +124,19 @@ async def request_id_and_access_log(request: Request, call_next):
     start = time.perf_counter()
     status = 500
     try:
-        response = await call_next(request)
+        declared = request.headers.get("content-length", "")
+        limit = MAX_UPLOAD_BYTES + 1024 * 1024 if request.url.path == "/upload" else MAX_BODY_BYTES
+        if declared.isdigit() and int(declared) > limit:
+            response = JSONResponse(status_code=413, content={"detail": "Request body is too large"})
+        else:
+            response = await call_next(request)
         status = response.status_code
         response.headers["X-Request-ID"] = request_id
+        response.headers.setdefault("X-Content-Type-Options", "nosniff")
+        response.headers.setdefault("Referrer-Policy", "no-referrer")
+        if request.url.path != "/health":
+            # Responses carry health information: keep them out of shared caches.
+            response.headers.setdefault("Cache-Control", "no-store")
         return response
     finally:
         duration_ms = (time.perf_counter() - start) * 1000
@@ -131,15 +149,17 @@ async def request_id_and_access_log(request: Request, call_next):
 UPLOAD_DIR = os.getenv("UPLOAD_DIR", "data/uploads")
 MAX_UPLOAD_BYTES = int(os.getenv("MAX_UPLOAD_BYTES", str(5 * 1024 * 1024)))
 MAX_PDF_PAGES = int(os.getenv("MAX_PDF_PAGES", "15"))
+# Cap for every non-upload request body (an /ask body is a few hundred KB at most).
+MAX_BODY_BYTES = 1024 * 1024
 APP_API_TOKEN = os.getenv("APP_API_TOKEN", "").strip()
 if MAX_UPLOAD_BYTES <= 0 or MAX_PDF_PAGES <= 0:
     raise RuntimeError("MAX_UPLOAD_BYTES and MAX_PDF_PAGES must be positive")
 os.makedirs(UPLOAD_DIR, exist_ok=True)
 os.makedirs(METRICS_DIR, exist_ok=True)
-if not APP_API_TOKEN:
+if not config.AUTH_ENABLED and not APP_API_TOKEN:
     logger.warning(
-        "APP_API_TOKEN is not set: the API accepts unauthenticated requests. "
-        "Set it for any deployment reachable by others."
+        "AUTH_ENABLED is false and APP_API_TOKEN is not set: anyone who can reach this API "
+        "can use it. Enable authentication for any deployment reachable by others."
     )
 
 
@@ -164,7 +184,8 @@ class AskRequest(BaseModel):
     document_ids: Optional[List[str]] = None
     patient_label: Optional[str] = Field(default=None, max_length=128)
     report_id: Optional[str] = Field(default=None, max_length=128)
-    session_id: str = Field(min_length=1, max_length=128)
+    # Used only when AUTH_ENABLED is false; the signed-in user owns the data otherwise.
+    session_id: Optional[str] = Field(default=None, min_length=1, max_length=128)
     system1_enabled: bool = False
     system1_provider: Literal["codiv", "jevmodel", "laya"] = "codiv"
     system1_api_key: str = Field(default="", max_length=512)
@@ -187,7 +208,7 @@ class AskRequest(BaseModel):
 class System1TestRequest(BaseModel):
     provider: Literal["codiv", "jevmodel", "laya"] = "codiv"
     api_key: str = Field(min_length=1, max_length=512)
-    session_id: str = Field(default="global", min_length=1, max_length=128)
+    session_id: Optional[str] = Field(default=None, min_length=1, max_length=128)
 
 
 def _enforce_rate_limit(scope: str, session_key: str, per_session: int, global_limit: int) -> None:
@@ -217,6 +238,50 @@ def _require_session_id(value: str) -> str:
     return value
 
 
+audit_logger = logging.getLogger("healthrag.audit")
+_AUDIT_USERNAME_RE = re.compile(r"^[A-Za-z0-9_.@-]{1,64}$")
+
+
+def current_user(authorization: Optional[str] = Header(default=None)) -> Optional[auth.User]:
+    """The signed-in user, or None when authentication is disabled (legacy mode)."""
+    if not config.AUTH_ENABLED:
+        return None
+    scheme, _, token = (authorization or "").partition(" ")
+    user = auth.verify_token(token.strip()) if scheme.lower() == "bearer" and token.strip() else None
+    if user is None:
+        raise HTTPException(
+            status_code=401,
+            detail="Sign in required: missing, invalid or expired access token",
+            headers={"WWW-Authenticate": "Bearer"},
+        )
+    return user
+
+
+def _owner_key(user: Optional[auth.User], session_id: Optional[str]) -> str:
+    """Who owns the data this request touches.
+
+    A signed-in user always owns their own data: any session_id the client sends
+    is ignored, so one user cannot name another user's data. Only the legacy
+    no-authentication mode trusts a client-supplied session_id.
+    """
+    if user is not None:
+        return user.owner_key
+    if session_id is None:
+        raise HTTPException(status_code=422, detail="session_id is required")
+    return _require_session_id(session_id)
+
+
+def _audit(event: str, user: Optional[auth.User], **fields) -> None:
+    """One line per security-relevant action: who, what, which document. Never content."""
+    who = user.id if user is not None else "legacy-session"
+    extras = " ".join(f"{key}={value}" for key, value in fields.items())
+    audit_logger.info("%s user=%s %s", event, who, extras.strip())
+
+
+def _client_ip(request: Request) -> str:
+    return request.client.host if request.client else "unknown"
+
+
 def _safe_component(value: str, label: str) -> str:
     if not value or value in {".", ".."}:
         raise HTTPException(status_code=400, detail=f"Invalid {label}")
@@ -231,13 +296,105 @@ def health_check():
     return {"status": "ok"}
 
 
+class Credentials(BaseModel):
+    username: str = Field(min_length=1, max_length=64)
+    password: str = Field(min_length=1, max_length=1024)
+
+
+class PasswordChange(BaseModel):
+    current_password: str = Field(min_length=1, max_length=1024)
+    new_password: str = Field(min_length=1, max_length=1024)
+
+
+def _token_response(user: auth.User) -> dict:
+    return {
+        "access_token": auth.issue_token(user),
+        "token_type": "bearer",
+        "expires_in": auth.token_lifetime_seconds(),
+        "username": user.username,
+    }
+
+
+def _require_auth_enabled() -> None:
+    if not config.AUTH_ENABLED:
+        raise HTTPException(status_code=404, detail="Authentication is disabled")
+
+
+def _login_rate_limit(request: Request, scope: str) -> None:
+    _enforce_rate_limit(scope, _client_ip(request), config.RATE_LIMIT_LOGIN_PER_IP, config.RATE_LIMIT_LOGIN_GLOBAL)
+
+
+@app.get("/auth/config")
+def auth_config():
+    """What the UI needs to know before showing a sign-in form (public)."""
+    return {
+        "auth_enabled": config.AUTH_ENABLED,
+        "registration_enabled": config.AUTH_ENABLED and config.ALLOW_REGISTRATION,
+    }
+
+
+@app.post("/auth/login")
+def login(credentials: Credentials, request: Request):
+    _require_auth_enabled()
+    _login_rate_limit(request, "login")
+    try:
+        user = auth.authenticate(credentials.username, credentials.password)
+    except auth.AccountLocked as exc:
+        _audit("login_locked", None, ip=_client_ip(request))
+        raise HTTPException(status_code=429, detail=str(exc), headers={"Retry-After": str(exc.retry_after)})
+    except auth.InvalidCredentials:
+        shown = credentials.username if _AUDIT_USERNAME_RE.match(credentials.username) else "<invalid>"
+        _audit("login_failed", None, username=shown, ip=_client_ip(request))
+        raise HTTPException(status_code=401, detail="Invalid username or password")
+    _audit("login", user, ip=_client_ip(request))
+    return _token_response(user)
+
+
+@app.post("/auth/register", status_code=201)
+def register(credentials: Credentials, request: Request):
+    _require_auth_enabled()
+    if not config.ALLOW_REGISTRATION:
+        raise HTTPException(status_code=403, detail="Registration is disabled. Ask an administrator for an account.")
+    _login_rate_limit(request, "register")
+    try:
+        user = auth.create_user(credentials.username, credentials.password)
+    except auth.UserExists as exc:
+        raise HTTPException(status_code=409, detail=str(exc))
+    except auth.AuthError as exc:
+        raise HTTPException(status_code=422, detail=str(exc))
+    _audit("register", user, ip=_client_ip(request))
+    return {"username": user.username}
+
+
+@app.get("/auth/me")
+def whoami(user: Optional[auth.User] = Depends(current_user)):
+    _require_auth_enabled()
+    return {"username": user.username}
+
+
+@app.post("/auth/password")
+def change_password(change: PasswordChange, request: Request, user: Optional[auth.User] = Depends(current_user)):
+    """Change the password. All earlier tokens stop working; a fresh one is returned."""
+    _require_auth_enabled()
+    _login_rate_limit(request, "password")
+    try:
+        auth.change_password(user, change.current_password, change.new_password)
+    except auth.InvalidCredentials as exc:
+        _audit("password_change_failed", user)
+        raise HTTPException(status_code=401, detail=str(exc))
+    except auth.AuthError as exc:
+        raise HTTPException(status_code=422, detail=str(exc))
+    _audit("password_changed", user)
+    return _token_response(user)
+
+
 @app.post("/system1/test", dependencies=[Depends(require_app_token)])
-def test_system1_endpoint(req: System1TestRequest):
+def test_system1_endpoint(req: System1TestRequest, user: Optional[auth.User] = Depends(current_user)):
     """Probe connection to the selected System 1 provider with a non-sensitive sample."""
     from app.system1 import get_system1_adapter, System1AuthError, System1QuotaError, System1Error
     _enforce_rate_limit(
         "system1-test",
-        _safe_component(req.session_id, "session_id")[:64],  # rate-limit key only; no data access
+        user.owner_key if user is not None else _safe_component(req.session_id or "global", "session_id")[:64],  # rate-limit key only; no data access
         config.RATE_LIMIT_SYSTEM1_TEST_PER_SESSION,
         config.RATE_LIMIT_SYSTEM1_TEST_GLOBAL,
     )
@@ -287,9 +444,14 @@ def _index_upload(
 
 
 @app.post("/upload", dependencies=[Depends(require_app_token)])
-async def upload_document(file: UploadFile = File(...), session_id: str = Form(...), patient_label: str = Form("")):
+async def upload_document(
+    file: UploadFile = File(...),
+    session_id: Optional[str] = Form(None),
+    patient_label: str = Form(""),
+    user: Optional[auth.User] = Depends(current_user),
+):
+    safe_session = _owner_key(user, session_id)
     filename = _safe_component(file.filename or "", "filename")
-    safe_session = _require_session_id(session_id)
     patient_label = (patient_label or "").strip()
     if len(patient_label) > 128:
         raise HTTPException(status_code=400, detail="Patient label must be 128 characters or fewer")
@@ -337,6 +499,7 @@ async def upload_document(file: UploadFile = File(...), session_id: str = Form(.
                 "pages_processed": 0,
             }
 
+        _audit("upload", user, document_id=document_id)
         # PDF parsing, OCR and embedding are CPU-bound and blocking: run them
         # in a worker thread so the event loop keeps serving other requests.
         page_count, chunk_count = await run_in_threadpool(
@@ -369,10 +532,14 @@ async def upload_document(file: UploadFile = File(...), session_id: str = Form(.
 
 
 @app.get("/document-pdf", dependencies=[Depends(require_app_token)])
-def get_document_pdf(document_id: str, session_id: str):
+def get_document_pdf(
+    document_id: str,
+    session_id: Optional[str] = None,
+    user: Optional[auth.User] = Depends(current_user),
+):
     """Serve a PDF by unique upload ID, never by a potentially duplicated filename."""
+    safe_session = _owner_key(user, session_id)
     safe_id = _safe_component(document_id, "document_id")
-    safe_session = _require_session_id(session_id)
     record = next(
         (item for item in list_document_records(safe_session) if item["document_id"] == safe_id),
         None,
@@ -392,10 +559,11 @@ def get_document_pdf(document_id: str, session_id: str):
 
 
 @app.post("/ask", dependencies=[Depends(require_app_token)])
-def ask_question_endpoint(req: AskRequest):
+def ask_question_endpoint(req: AskRequest, user: Optional[auth.User] = Depends(current_user)):
     question = req.question.strip()
     if not question:
         raise HTTPException(status_code=400, detail="Question cannot be empty")
+    session_id = _owner_key(user, req.session_id)
 
     # Streamlit sends the current turn as the final history item. Remove it
     # before resolving a context-only follow-up, then pass the same clean
@@ -409,7 +577,6 @@ def ask_question_endpoint(req: AskRequest):
         ):
             conversation_history = conversation_history[:-1]
     question = _resolve_contextual_followup(question, conversation_history)
-    session_id = _require_session_id(req.session_id)
     _enforce_rate_limit("ask", session_id, config.RATE_LIMIT_ASK_PER_SESSION, config.RATE_LIMIT_ASK_GLOBAL)
     if req.document_names is not None and len(req.document_names) > 100:
         raise HTTPException(status_code=400, detail="Too many document filters")
@@ -495,6 +662,7 @@ def ask_question_endpoint(req: AskRequest):
             "route": "CLARIFICATION",
             "structured_data": {"confidence": "low", "medical_entities": [test_name] if test_name else [], "requires_doctor_review": True},
         }
+    _audit("ask", user, documents=len(selected_docs), provider=req.provider)
     try:
         return answer_question(
             question, req.provider, req.api_key,
@@ -532,15 +700,19 @@ def ask_question_endpoint(req: AskRequest):
 
 
 @app.get("/documents", dependencies=[Depends(require_app_token)])
-def get_documents(session_id: str):
-    safe_session = _require_session_id(session_id)
+def get_documents(session_id: Optional[str] = None, user: Optional[auth.User] = Depends(current_user)):
+    safe_session = _owner_key(user, session_id)
     return {"documents": list_documents(safe_session), "records": list_document_records(safe_session)}
 
 
 @app.delete("/documents/{document_id}", dependencies=[Depends(require_app_token)])
-def delete_document_endpoint(document_id: str, session_id: str):
+def delete_document_endpoint(
+    document_id: str,
+    session_id: Optional[str] = None,
+    user: Optional[auth.User] = Depends(current_user),
+):
     """Delete one upload (indexed chunks and stored PDF) from this session only."""
-    safe_session = _require_session_id(session_id)
+    safe_session = _owner_key(user, session_id)
     if document_id.startswith("legacy:"):
         raise HTTPException(
             status_code=400,
@@ -550,5 +722,6 @@ def delete_document_endpoint(document_id: str, session_id: str):
     result = delete_upload(UPLOAD_DIR, safe_session, safe_id)
     if result is None:
         raise HTTPException(status_code=404, detail="Document not found")
+    _audit("delete", user, document_id=safe_id, files=result["files_removed"])
     logger.info("Deleted upload document_id=%s (%d file(s))", safe_id, result["files_removed"])
     return {"message": "Document deleted", **result}

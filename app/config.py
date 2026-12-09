@@ -76,6 +76,33 @@ RATE_LIMIT_UPLOAD_GLOBAL = _int_env("RATE_LIMIT_UPLOAD_GLOBAL", 120, minimum=0)
 RATE_LIMIT_SYSTEM1_TEST_PER_SESSION = _int_env("RATE_LIMIT_SYSTEM1_TEST_PER_SESSION", 5, minimum=0)
 RATE_LIMIT_SYSTEM1_TEST_GLOBAL = _int_env("RATE_LIMIT_SYSTEM1_TEST_GLOBAL", 30, minimum=0)
 
+# ── Authentication ─────────────────────────────────────────────────────────
+# With AUTH_ENABLED, every data endpoint needs a signed-in user and documents
+# belong to that user, not to a client-chosen session ID.
+def _bool_env(name: str, default: bool) -> bool:
+    return os.getenv(name, str(default)).strip().lower() in {"1", "true", "yes", "on"}
+
+
+AUTH_ENABLED = _bool_env("AUTH_ENABLED", True)
+# Signs access tokens. At least 32 characters. When unset, a random key is
+# generated once and kept in DATA_DIR/.auth_secret (fine for one instance).
+AUTH_SECRET_KEY = os.getenv("AUTH_SECRET_KEY", "").strip()
+AUTH_TOKEN_TTL_HOURS = _int_env("AUTH_TOKEN_TTL_HOURS", 8)
+AUTH_DB_PATH = os.getenv("AUTH_DB_PATH", os.path.join(DATA_DIR, "auth.db"))
+AUTH_MIN_PASSWORD_LENGTH = _int_env("AUTH_MIN_PASSWORD_LENGTH", 12, minimum=8)
+AUTH_MAX_FAILED_ATTEMPTS = _int_env("AUTH_MAX_FAILED_ATTEMPTS", 5)
+AUTH_LOCKOUT_MINUTES = _int_env("AUTH_LOCKOUT_MINUTES", 15)
+# Self-service sign-up. Off by default: create users with the CLI or the
+# bootstrap variables below.
+ALLOW_REGISTRATION = _bool_env("ALLOW_REGISTRATION", False)
+# Creates this user at start-up when no user exists yet (first-run setup).
+AUTH_BOOTSTRAP_USERNAME = os.getenv("AUTH_BOOTSTRAP_USERNAME", "").strip()
+AUTH_BOOTSTRAP_PASSWORD = os.getenv("AUTH_BOOTSTRAP_PASSWORD", "")
+RATE_LIMIT_LOGIN_PER_IP = _int_env("RATE_LIMIT_LOGIN_PER_IP", 20, minimum=0)
+RATE_LIMIT_LOGIN_GLOBAL = _int_env("RATE_LIMIT_LOGIN_GLOBAL", 200, minimum=0)
+if AUTH_SECRET_KEY and len(AUTH_SECRET_KEY) < 32:
+    raise RuntimeError("AUTH_SECRET_KEY must be at least 32 characters")
+
 # Logging
 LOG_LEVEL = os.getenv("LOG_LEVEL", "INFO").strip().upper()
 

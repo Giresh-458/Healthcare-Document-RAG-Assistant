@@ -11,6 +11,9 @@ os.environ["DATA_DIR"] = _TEST_DATA_DIR
 os.environ["CHROMA_DIR"] = os.path.join(_TEST_DATA_DIR, "chroma")
 os.environ["METRICS_DIR"] = os.path.join(_TEST_DATA_DIR, "metrics")
 os.environ["UPLOAD_DIR"] = os.path.join(_TEST_DATA_DIR, "uploads")
+# The suite exercises the legacy session mode; tests/test_auth.py switches
+# authentication on explicitly.
+os.environ["AUTH_ENABLED"] = "false"
 atexit.register(shutil.rmtree, _TEST_DATA_DIR, ignore_errors=True)
 
 import pytest

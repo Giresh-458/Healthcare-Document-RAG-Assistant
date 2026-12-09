@@ -4,11 +4,13 @@ import os
 import base64
 import uuid
 import html
+import time
 from dotenv import load_dotenv
 
 from app.faq_content import show_faq_dialog
 from app.bug_report import show_bug_report_dialog
 from app.system1 import SYSTEM1_PROVIDERS
+from app.ui_auth import render_sign_in
 
 load_dotenv()
 
@@ -17,7 +19,26 @@ APP_API_TOKEN = os.getenv("APP_API_TOKEN", "").strip()
 
 
 def _api_headers():
-    return {"X-App-Token": APP_API_TOKEN} if APP_API_TOKEN else {}
+    headers = {"X-App-Token": APP_API_TOKEN} if APP_API_TOKEN else {}
+    token = st.session_state.get("auth_token")
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+    return headers
+
+
+def _on_response(response, *args, **kwargs):
+    """Drop an expired or revoked login so the next interaction asks for a new one.
+
+    Only the API's own sign-in failures carry WWW-Authenticate, so a 401 caused
+    by a rejected LLM key does not sign the user out.
+    """
+    if response.status_code == 401 and "Bearer" in response.headers.get("WWW-Authenticate", ""):
+        st.session_state.pop("auth_token", None)
+        st.session_state["auth_notice"] = "Your session expired. Please sign in again."
+
+
+_http = requests.Session()
+_http.hooks["response"].append(_on_response)
 
 # ──────────────────────── SESSION ISOLATION ────────────────────────
 if "session_id" not in st.session_state:
@@ -29,6 +50,69 @@ st.set_page_config(
     layout="wide",
     initial_sidebar_state="expanded"
 )
+
+# ──────────────────────── AUTHENTICATION GATE ────────────────────────
+@st.cache_data(ttl=30, show_spinner=False)
+def _fetch_auth_config():
+    """The API's sign-in settings; None when the backend cannot be reached."""
+    try:
+        res = requests.get(f"{API_URL}/auth/config", timeout=3)
+        return res.json() if res.status_code == 200 else None
+    except (requests.RequestException, ValueError):
+        return None
+
+
+def _sign_in(username, password):
+    try:
+        res = requests.post(
+            f"{API_URL}/auth/login", json={"username": username, "password": password},
+            headers={"X-App-Token": APP_API_TOKEN} if APP_API_TOKEN else {}, timeout=20,
+        )
+    except requests.RequestException:
+        return "Could not reach the backend. Please try again."
+    if res.status_code != 200:
+        try:
+            return str(res.json().get("detail", "Sign-in failed."))
+        except ValueError:
+            return "Sign-in failed."
+    data = res.json()
+    st.session_state.auth_token = data["access_token"]
+    st.session_state.auth_username = data["username"]
+    st.session_state.auth_expires_at = time.time() + max(60, int(data["expires_in"]) - 30)
+    st.session_state.messages = []
+    st.session_state.pop("auth_notice", None)
+    return None
+
+
+def _create_account(username, password):
+    try:
+        res = requests.post(
+            f"{API_URL}/auth/register", json={"username": username, "password": password},
+            headers={"X-App-Token": APP_API_TOKEN} if APP_API_TOKEN else {}, timeout=20,
+        )
+    except requests.RequestException:
+        return "Could not reach the backend. Please try again."
+    if res.status_code == 201:
+        return None
+    try:
+        return str(res.json().get("detail", "Could not create the account."))
+    except ValueError:
+        return "Could not create the account."
+
+
+_auth_config = _fetch_auth_config() or {}
+AUTH_ENABLED = bool(_auth_config.get("auth_enabled"))
+if AUTH_ENABLED:
+    if st.session_state.get("auth_token") and time.time() >= st.session_state.get("auth_expires_at", 0):
+        st.session_state.pop("auth_token", None)
+        st.session_state["auth_notice"] = "Your session expired. Please sign in again."
+    if not st.session_state.get("auth_token"):
+        render_sign_in(
+            _sign_in,
+            _create_account if _auth_config.get("registration_enabled") else None,
+            notice=st.session_state.get("auth_notice"),
+        )
+        st.stop()
 
 # ──────────────────────── CUSTOM CSS ────────────────────────
 st.markdown("""
@@ -196,6 +280,12 @@ st.markdown("""
 
 # ──────────────────────── SIDEBAR ────────────────────────
 with st.sidebar:
+    if AUTH_ENABLED:
+        st.caption(f"Signed in as **{st.session_state.get('auth_username', '')}**")
+        if st.button("Sign out", use_container_width=True):
+            for key in ("auth_token", "auth_username", "auth_expires_at", "messages"):
+                st.session_state.pop(key, None)
+            st.rerun()
     col_help, col_bug = st.columns(2)
     with col_help:
         if st.button("❓ FAQ / Help", use_container_width=True, help="Open FAQ, API key setup instructions, free tier comparison, and troubleshooting"):
@@ -247,7 +337,7 @@ with st.sidebar:
                         "api_key": system1_api_key.strip(),
                         "session_id": st.session_state.session_id,
                     }
-                    probe_res = requests.post(
+                    probe_res = _http.post(
                         f"{API_URL}/system1/test",
                         json=probe_payload,
                         headers=_api_headers(),
@@ -286,7 +376,7 @@ with st.sidebar:
                     files = {"file": ("hemoglobin-report-format.pdf", f.read(), "application/pdf")}
                     data = {"session_id": st.session_state.session_id, "patient_label": "Demo Patient"}
                     try:
-                        res = requests.post(f"{API_URL}/upload", files=files, data=data, headers=_api_headers(), timeout=60)
+                        res = _http.post(f"{API_URL}/upload", files=files, data=data, headers=_api_headers(), timeout=60)
                         if res.status_code == 200 and res.json().get("duplicate"):
                             st.info("The demo report is already loaded.")
                         elif res.status_code == 200:
@@ -331,7 +421,7 @@ with st.sidebar:
                         "patient_label": patient_label_input.strip(),
                     }
                     try:
-                        res = requests.post(
+                        res = _http.post(
                             f"{API_URL}/upload",
                             files=files,
                             data=data,
@@ -367,7 +457,7 @@ with st.sidebar:
     st.markdown("### Chat Context")
     st.caption("Patient labels help scope a demo query; they are not verified identity or access control.")
     try:
-        docs_response = requests.get(
+        docs_response = _http.get(
             f"{API_URL}/documents",
             params={"session_id": st.session_state.session_id},
             headers=_api_headers(),
@@ -582,7 +672,7 @@ with tab1:
                         try:
                             # One question can involve a routing call, up to two System 1
                             # gate calls (each with a bounded retry) and the answer LLM.
-                            res = requests.post(f"{API_URL}/ask", json=payload, headers=_api_headers(), timeout=150)
+                            res = _http.post(f"{API_URL}/ask", json=payload, headers=_api_headers(), timeout=150)
                             if res.status_code == 200:
                                 data = res.json()
                                 answer = data.get("answer", "")
@@ -616,7 +706,7 @@ with tab2:
     if flash:
         st.success(flash)
     try:
-        docs_res = requests.get(f"{API_URL}/documents", params={"session_id": st.session_state.session_id}, headers=_api_headers(), timeout=3)
+        docs_res = _http.get(f"{API_URL}/documents", params={"session_id": st.session_state.session_id}, headers=_api_headers(), timeout=3)
         if docs_res.status_code == 200:
             doc_records = docs_res.json().get("records", [])
             if doc_records:
@@ -627,7 +717,7 @@ with tab2:
                 if not str(selected_doc["document_id"]).startswith("legacy:"):
                     if st.button("🗑️ Delete this upload", help="Removes the PDF and its indexed text from this session."):
                         try:
-                            del_res = requests.delete(
+                            del_res = _http.delete(
                                 f"{API_URL}/documents/{selected_doc['document_id']}",
                                 params={"session_id": st.session_state.session_id},
                                 headers=_api_headers(),
@@ -642,7 +732,7 @@ with tab2:
                             st.error("Could not reach the backend to delete the document.")
 
                 try:
-                    pdf_res = requests.get(
+                    pdf_res = _http.get(
                         f"{API_URL}/document-pdf",
                         params={
                             "document_id": selected_doc["document_id"],

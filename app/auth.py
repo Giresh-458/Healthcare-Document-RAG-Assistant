@@ -1,0 +1,359 @@
+"""User accounts and signed access tokens, using only the standard library.
+
+- Passwords are hashed with scrypt (random salt, parameters stored per hash).
+- A user is locked out for AUTH_LOCKOUT_MINUTES after AUTH_MAX_FAILED_ATTEMPTS
+  wrong passwords in a row.
+- Access tokens are HMAC-SHA256 signed and expire. They embed a fingerprint of
+  the password hash, so changing a password invalidates every earlier token.
+- A user's documents are keyed by ``User.owner_key`` (derived from a random user
+  ID), so the owner is decided by the server and never by the client.
+
+Create the first user with ``python -m app.auth create-user NAME`` or with the
+AUTH_BOOTSTRAP_USERNAME / AUTH_BOOTSTRAP_PASSWORD variables.
+"""
+import base64
+import getpass
+import hashlib
+import hmac
+import json
+import logging
+import os
+import re
+import secrets
+import sqlite3
+import sys
+import threading
+import time
+import uuid
+from dataclasses import dataclass
+from typing import Optional
+
+from app import config
+
+logger = logging.getLogger("healthrag.auth")
+
+_SCRYPT_N, _SCRYPT_R, _SCRYPT_P = 2 ** 15, 8, 1
+_SCRYPT_MAXMEM = 2 ** 27
+_MAX_PASSWORD_CHARS = 256  # bounds the work an attacker can force per request
+_USERNAME_RE = re.compile(r"^[A-Za-z0-9_.@-]{3,64}$")
+
+
+class AuthError(Exception):
+    """Base class; the message is safe to show to the user."""
+
+
+class InvalidCredentials(AuthError):
+    pass
+
+
+class AccountLocked(AuthError):
+    def __init__(self, retry_after: int):
+        super().__init__(f"Too many failed attempts. Try again in {retry_after} seconds.")
+        self.retry_after = retry_after
+
+
+class InvalidInput(AuthError):
+    pass
+
+
+class UserExists(AuthError):
+    pass
+
+
+@dataclass(frozen=True)
+class User:
+    id: str
+    username: str
+
+    @property
+    def owner_key(self) -> str:
+        """Key that owns this user's documents (matches the 16-64 char session ID format)."""
+        return f"u{self.id}"
+
+
+# ── password hashing ─────────────────────────────────────────────────────────
+
+def _b64e(raw: bytes) -> str:
+    return base64.urlsafe_b64encode(raw).rstrip(b"=").decode("ascii")
+
+
+def _b64d(text: str) -> bytes:
+    return base64.urlsafe_b64decode(text + "=" * (-len(text) % 4))
+
+
+def hash_password(password: str) -> str:
+    salt = secrets.token_bytes(16)
+    digest = hashlib.scrypt(
+        password.encode("utf-8"), salt=salt, n=_SCRYPT_N, r=_SCRYPT_R, p=_SCRYPT_P,
+        maxmem=_SCRYPT_MAXMEM, dklen=32,
+    )
+    return f"scrypt${_SCRYPT_N}${_SCRYPT_R}${_SCRYPT_P}${_b64e(salt)}${_b64e(digest)}"
+
+
+def verify_password(password: str, stored: str) -> bool:
+    try:
+        scheme, n, r, p, salt, digest = stored.split("$")
+        if scheme != "scrypt":
+            return False
+        expected = _b64d(digest)
+        actual = hashlib.scrypt(
+            password.encode("utf-8"), salt=_b64d(salt), n=int(n), r=int(r), p=int(p),
+            maxmem=_SCRYPT_MAXMEM, dklen=len(expected),
+        )
+    except (ValueError, TypeError):
+        return False
+    return hmac.compare_digest(actual, expected)
+
+
+_DUMMY_HASH = None
+
+
+def _dummy_hash() -> str:
+    """Verified against for unknown usernames, so timing does not reveal them."""
+    global _DUMMY_HASH
+    if _DUMMY_HASH is None:
+        _DUMMY_HASH = hash_password(secrets.token_urlsafe(16))
+    return _DUMMY_HASH
+
+
+# ── storage ──────────────────────────────────────────────────────────────────
+
+_LOCK = threading.Lock()
+
+
+def _connect() -> sqlite3.Connection:
+    path = config.AUTH_DB_PATH
+    os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
+    conn = sqlite3.connect(path, timeout=10)
+    conn.row_factory = sqlite3.Row
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS users ("
+        " id TEXT PRIMARY KEY,"
+        " username TEXT NOT NULL,"
+        " username_key TEXT NOT NULL UNIQUE,"
+        " password_hash TEXT NOT NULL,"
+        " created_at INTEGER NOT NULL,"
+        " failed_attempts INTEGER NOT NULL DEFAULT 0,"
+        " locked_until INTEGER NOT NULL DEFAULT 0,"
+        " disabled INTEGER NOT NULL DEFAULT 0)"
+    )
+    return conn
+
+
+def _validate_username(username: str) -> str:
+    username = (username or "").strip()
+    if not _USERNAME_RE.match(username):
+        raise InvalidInput("Username must be 3-64 characters: letters, digits and . _ @ -")
+    return username
+
+
+def validate_password(password: str, username: str = "") -> None:
+    if len(password or "") < config.AUTH_MIN_PASSWORD_LENGTH:
+        raise InvalidInput(f"Password must be at least {config.AUTH_MIN_PASSWORD_LENGTH} characters.")
+    if len(password) > _MAX_PASSWORD_CHARS:
+        raise InvalidInput(f"Password must be at most {_MAX_PASSWORD_CHARS} characters.")
+    if username and password.casefold() == username.casefold():
+        raise InvalidInput("Password must not be the same as the username.")
+
+
+def create_user(username: str, password: str) -> User:
+    username = _validate_username(username)
+    validate_password(password, username)
+    user_id = uuid.uuid4().hex
+    password_hash = hash_password(password)
+    with _LOCK, _connect() as conn:
+        try:
+            conn.execute(
+                "INSERT INTO users (id, username, username_key, password_hash, created_at) VALUES (?,?,?,?,?)",
+                (user_id, username, username.casefold(), password_hash, int(time.time())),
+            )
+        except sqlite3.IntegrityError:
+            raise UserExists("That username is already taken.")
+    return User(id=user_id, username=username)
+
+
+def user_count() -> int:
+    with _LOCK, _connect() as conn:
+        return conn.execute("SELECT COUNT(*) FROM users").fetchone()[0]
+
+
+def set_disabled(username: str, disabled: bool) -> bool:
+    with _LOCK, _connect() as conn:
+        cur = conn.execute(
+            "UPDATE users SET disabled=? WHERE username_key=?", (1 if disabled else 0, username.strip().casefold())
+        )
+        return cur.rowcount > 0
+
+
+def authenticate(username: str, password: str, now: Optional[float] = None) -> User:
+    """Return the user for valid credentials; raise InvalidCredentials or AccountLocked."""
+    now = int(time.time() if now is None else now)
+    key = (username or "").strip().casefold()
+    password = password or ""
+    if len(password) > _MAX_PASSWORD_CHARS:
+        raise InvalidCredentials("Invalid username or password.")
+    # Decide inside the transaction, raise after it: leaving the `with` block by
+    # an exception would roll back the failed-attempt counter and defeat lockout.
+    outcome: Optional[AuthError] = None
+    user: Optional[User] = None
+    with _LOCK, _connect() as conn:
+        row = conn.execute("SELECT * FROM users WHERE username_key=?", (key,)).fetchone()
+        if row is None or row["disabled"]:
+            verify_password(password, _dummy_hash())
+            outcome = InvalidCredentials("Invalid username or password.")
+        elif row["locked_until"] > now:
+            outcome = AccountLocked(int(row["locked_until"] - now))
+        elif not verify_password(password, row["password_hash"]):
+            attempts = row["failed_attempts"] + 1
+            locked_until = 0
+            if attempts >= config.AUTH_MAX_FAILED_ATTEMPTS:
+                locked_until = now + config.AUTH_LOCKOUT_MINUTES * 60
+                attempts = 0
+            conn.execute(
+                "UPDATE users SET failed_attempts=?, locked_until=? WHERE id=?",
+                (attempts, locked_until, row["id"]),
+            )
+            outcome = (
+                AccountLocked(config.AUTH_LOCKOUT_MINUTES * 60)
+                if locked_until
+                else InvalidCredentials("Invalid username or password.")
+            )
+        else:
+            conn.execute("UPDATE users SET failed_attempts=0, locked_until=0 WHERE id=?", (row["id"],))
+            user = User(id=row["id"], username=row["username"])
+    if outcome is not None:
+        raise outcome
+    return user
+
+
+def change_password(user: User, current_password: str, new_password: str) -> None:
+    """Set a new password. Every token issued before this call stops working."""
+    validate_password(new_password, user.username)
+    with _LOCK, _connect() as conn:
+        row = conn.execute("SELECT password_hash FROM users WHERE id=?", (user.id,)).fetchone()
+        if row is None or not verify_password(current_password or "", row["password_hash"]):
+            raise InvalidCredentials("Current password is incorrect.")
+        conn.execute("UPDATE users SET password_hash=? WHERE id=?", (hash_password(new_password), user.id))
+
+
+def ensure_bootstrap_user() -> Optional[User]:
+    """First-run setup: create the AUTH_BOOTSTRAP_* user when no user exists."""
+    if user_count() > 0:
+        return None
+    if not (config.AUTH_BOOTSTRAP_USERNAME and config.AUTH_BOOTSTRAP_PASSWORD):
+        logger.warning(
+            "Authentication is enabled but no user exists. Create one with "
+            "'python -m app.auth create-user NAME' or set AUTH_BOOTSTRAP_USERNAME "
+            "and AUTH_BOOTSTRAP_PASSWORD."
+        )
+        return None
+    user = create_user(config.AUTH_BOOTSTRAP_USERNAME, config.AUTH_BOOTSTRAP_PASSWORD)
+    logger.info("Created bootstrap user %s", user.username)
+    return user
+
+
+# ── tokens ───────────────────────────────────────────────────────────────────
+
+_secret_cache = {}
+
+
+def _secret() -> bytes:
+    if config.AUTH_SECRET_KEY:
+        return config.AUTH_SECRET_KEY.encode("utf-8")
+    path = os.path.join(config.DATA_DIR, ".auth_secret")
+    if path not in _secret_cache:
+        os.makedirs(config.DATA_DIR, exist_ok=True)
+        try:
+            with open(path, "rb") as handle:
+                value = handle.read().strip()
+        except FileNotFoundError:
+            value = secrets.token_urlsafe(48).encode("ascii")
+            fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            with os.fdopen(fd, "wb") as handle:
+                handle.write(value)
+            logger.warning(
+                "AUTH_SECRET_KEY is not set: generated a signing key in %s. "
+                "Set AUTH_SECRET_KEY when running more than one instance.", path,
+            )
+        _secret_cache[path] = value
+    return _secret_cache[path]
+
+
+def _sign(payload: str) -> str:
+    return _b64e(hmac.new(_secret(), payload.encode("ascii"), hashlib.sha256).digest())
+
+
+def _password_fingerprint(password_hash: str) -> str:
+    return hashlib.sha256(password_hash.encode("utf-8")).hexdigest()[:16]
+
+
+def issue_token(user: User, now: Optional[float] = None) -> str:
+    now = int(time.time() if now is None else now)
+    with _LOCK, _connect() as conn:
+        row = conn.execute("SELECT password_hash FROM users WHERE id=?", (user.id,)).fetchone()
+    if row is None:
+        raise InvalidCredentials("Unknown user.")
+    body = _b64e(json.dumps({
+        "sub": user.id,
+        "iat": now,
+        "exp": now + config.AUTH_TOKEN_TTL_HOURS * 3600,
+        "pv": _password_fingerprint(row["password_hash"]),
+    }, separators=(",", ":")).encode("utf-8"))
+    return f"{body}.{_sign(body)}"
+
+
+def token_lifetime_seconds() -> int:
+    return config.AUTH_TOKEN_TTL_HOURS * 3600
+
+
+def verify_token(token: str, now: Optional[float] = None) -> Optional[User]:
+    """The user a valid, unexpired token belongs to; None for anything else."""
+    now = int(time.time() if now is None else now)
+    try:
+        body, signature = (token or "").split(".")
+        if not hmac.compare_digest(signature, _sign(body)):
+            return None
+        claims = json.loads(_b64d(body))
+        if int(claims["exp"]) <= now:
+            return None
+        user_id, fingerprint = str(claims["sub"]), str(claims["pv"])
+    except (ValueError, KeyError, TypeError, UnicodeError):
+        return None
+    with _LOCK, _connect() as conn:
+        row = conn.execute("SELECT * FROM users WHERE id=?", (user_id,)).fetchone()
+    if row is None or row["disabled"]:
+        return None
+    if not hmac.compare_digest(fingerprint, _password_fingerprint(row["password_hash"])):
+        return None
+    return User(id=row["id"], username=row["username"])
+
+
+# ── command line ─────────────────────────────────────────────────────────────
+
+def _cli(argv) -> int:
+    usage = "usage: python -m app.auth create-user NAME | disable-user NAME | enable-user NAME"
+    if len(argv) != 2 or argv[0] not in {"create-user", "disable-user", "enable-user"}:
+        print(usage, file=sys.stderr)
+        return 2
+    command, name = argv
+    try:
+        if command == "create-user":
+            password = getpass.getpass("Password: ")
+            if password != getpass.getpass("Repeat password: "):
+                print("Passwords do not match.", file=sys.stderr)
+                return 1
+            user = create_user(name, password)
+            print(f"Created user {user.username}")
+        else:
+            if not set_disabled(name, command == "disable-user"):
+                print("No such user.", file=sys.stderr)
+                return 1
+            print(f"{'Disabled' if command == 'disable-user' else 'Enabled'} {name}")
+    except AuthError as exc:
+        print(str(exc), file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(_cli(sys.argv[1:]))
