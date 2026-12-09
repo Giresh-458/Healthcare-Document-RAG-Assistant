@@ -14,13 +14,13 @@ def test_upload_invalid_file_type():
     """Test uploading a non-PDF file."""
     # Simulate a txt file upload
     files = {'file': ('test.txt', b'fake content')}
-    response = client.post("/upload", files=files)
+    response = client.post("/upload", files=files, data={"session_id": "test-session-0001"})
     assert response.status_code == 400
     assert "Only PDF files are allowed" in response.json()["detail"]
 
 def test_ask_empty_question():
     """Test asking an empty question."""
-    response = client.post("/ask", json={"question": "   "})
+    response = client.post("/ask", json={"question": "   ", "session_id": "test-session-0001"})
     assert response.status_code == 400
     assert "Question cannot be empty" in response.json()["detail"]
 
@@ -33,7 +33,7 @@ def test_upload_rejects_fake_pdf_header(tmp_path, monkeypatch):
     response = client.post(
         "/upload",
         files={"file": ("fake.pdf", b"not a PDF", "application/pdf")},
-        data={"session_id": "test-session"},
+        data={"session_id": "test-session-0001"},
     )
     assert response.status_code == 400
     assert "PDF header" in response.json()["detail"]
@@ -44,7 +44,7 @@ def test_api_token_gate_rejects_missing_token(monkeypatch):
     import app.main as main_module
 
     monkeypatch.setattr(main_module, "APP_API_TOKEN", "test-secret")
-    response = client.get("/documents", params={"session_id": "test-session"})
+    response = client.get("/documents", params={"session_id": "test-session-0001"})
     assert response.status_code == 401
 
 
@@ -54,7 +54,7 @@ def test_api_token_gate_accepts_correct_token(monkeypatch):
     monkeypatch.setattr(main_module, "APP_API_TOKEN", "test-secret")
     response = client.get(
         "/documents",
-        params={"session_id": "test-session"},
+        params={"session_id": "test-session-0001"},
         headers={"X-App-Token": "test-secret"},
     )
     assert response.status_code == 200
@@ -67,7 +67,7 @@ def test_upload_requires_token_when_configured(monkeypatch):
     response = client.post(
         "/upload",
         files={"file": ("report.pdf", b"%PDF-1.4 fake", "application/pdf")},
-        data={"session_id": "test-session"},
+        data={"session_id": "test-session-0001"},
     )
     assert response.status_code == 401
 
@@ -83,12 +83,12 @@ def test_document_pdf_serves_unique_upload_by_id(tmp_path, monkeypatch):
         main_module,
         "list_document_records",
         lambda session_id: [{"document_id": document_id, "document_name": "report.pdf"}]
-        if session_id == "session-a" else [],
+        if session_id == "session-a-000001" else [],
     )
-    (tmp_path / f"session-a_{document_id}_report.pdf").write_bytes(b"%PDF-1.4 test")
+    (tmp_path / f"session-a-000001_{document_id}_report.pdf").write_bytes(b"%PDF-1.4 test")
     response = client.get(
         "/document-pdf",
-        params={"document_id": document_id, "session_id": "session-a"},
+        params={"document_id": document_id, "session_id": "session-a-000001"},
     )
     assert response.status_code == 200
     assert response.headers["content-type"] == "application/pdf"
@@ -103,7 +103,7 @@ def test_document_pdf_does_not_serve_another_session(tmp_path, monkeypatch):
     monkeypatch.setattr(main_module, "list_document_records", lambda session_id: [])
     response = client.get(
         "/document-pdf",
-        params={"document_id": "abc123", "session_id": "session-b"},
+        params={"document_id": "abc123", "session_id": "session-b-000001"},
     )
     assert response.status_code == 404
 
@@ -114,7 +114,7 @@ def test_document_pdf_requires_shared_token_when_configured(monkeypatch):
     monkeypatch.setattr(main_module, "APP_API_TOKEN", "test-secret")
     response = client.get(
         "/document-pdf",
-        params={"document_id": "abc123", "session_id": "session-a"},
+        params={"document_id": "abc123", "session_id": "session-a-000001"},
     )
     assert response.status_code == 401
 
@@ -127,17 +127,17 @@ def test_same_filename_uploads_get_distinct_document_ids(tmp_path, monkeypatch):
     monkeypatch.setattr(main_module, "process_pdf", lambda path, filename, max_pages: [{"text": "Hemoglobin 12.4 g/dL", "page": 1, "document_name": filename}])
     monkeypatch.setattr(main_module, "chunk_text", lambda pages: [{"text": pages[0]["text"], "metadata": {"document_name": pages[0]["document_name"], "page": 1, "medical_entities": "hemoglobin"}}])
     indexed = []
-    monkeypatch.setattr(main_module, "add_documents", lambda chunks, session_id, document_id, patient_label: indexed.append((document_id, patient_label)))
+    monkeypatch.setattr(main_module, "add_documents", lambda chunks, session_id, document_id, patient_label, content_sha256: indexed.append((document_id, patient_label)))
 
     first = client.post(
         "/upload",
         files={"file": ("same.pdf", b"%PDF-1.4 first", "application/pdf")},
-        data={"session_id": "test-session", "patient_label": "Patient A"},
+        data={"session_id": "test-session-0001", "patient_label": "Patient A"},
     )
     second = client.post(
         "/upload",
         files={"file": ("same.pdf", b"%PDF-1.4 second", "application/pdf")},
-        data={"session_id": "test-session", "patient_label": "Patient B"},
+        data={"session_id": "test-session-0001", "patient_label": "Patient B"},
     )
 
     assert first.status_code == second.status_code == 200
@@ -147,8 +147,8 @@ def test_same_filename_uploads_get_distinct_document_ids(tmp_path, monkeypatch):
     assert len(indexed) == 2
     assert indexed[0][1] == "Patient A"
     assert indexed[1][1] == "Patient B"
-    assert (tmp_path / f"test-session_{first_data['document_id']}_same.pdf").exists()
-    assert (tmp_path / f"test-session_{second_data['document_id']}_same.pdf").exists()
+    assert (tmp_path / f"test-session-0001_{first_data['document_id']}_same.pdf").exists()
+    assert (tmp_path / f"test-session-0001_{second_data['document_id']}_same.pdf").exists()
 
 
 def test_ambiguous_multi_patient_question_requests_clarification(monkeypatch):
@@ -162,7 +162,7 @@ def test_ambiguous_multi_patient_question_requests_clarification(monkeypatch):
     monkeypatch.setattr(main_module, "answer_question", lambda *args, **kwargs: (_ for _ in ()).throw(AssertionError("should not answer ambiguous question")))
     response = client.post("/ask", json={
         "question": "What is the hemoglobin level?",
-        "session_id": "test-session",
+        "session_id": "test-session-0001",
         "document_ids": ["doc-a", "doc-b"],
     })
     assert response.status_code == 200
@@ -181,7 +181,7 @@ def test_my_question_does_not_assume_uploader_is_patient(monkeypatch):
     ])
     response = client.post("/ask", json={
         "question": "What is my hemoglobin level?",
-        "session_id": "test-session",
+        "session_id": "test-session-0001",
         "document_ids": ["doc-a"],
     })
     assert response.status_code == 200
@@ -215,7 +215,7 @@ def test_my_question_still_requires_verified_identity_even_with_selected_label(m
     ])
     response = client.post(
         "/ask",
-        json={"question": "What is my hemoglobin level?", "patient_label": "Patient A", "session_id": "test-session", "document_ids": ["doc-a"]},
+        json={"question": "What is my hemoglobin level?", "patient_label": "Patient A", "session_id": "test-session-0001", "document_ids": ["doc-a"]},
     )
     assert response.status_code == 200
     assert response.json()["clarification_required"] is True
@@ -232,7 +232,7 @@ def test_explicit_all_hemoglobin_query_is_not_blocked_as_ambiguous(monkeypatch):
     monkeypatch.setattr(main_module, "answer_question", lambda *args, **kwargs: {"route": "EXHAUSTIVE_HEMOGLOBIN_SCAN"})
     response = client.post("/ask", json={
         "question": "List all hemoglobin levels across all patients",
-        "session_id": "test-session",
+        "session_id": "test-session-0001",
         "document_ids": ["doc-a", "doc-b"],
     })
     assert response.status_code == 200
@@ -258,7 +258,7 @@ def test_ask_without_document_selection_fails_closed_before_lookup_or_generation
 
     response = client.post(
         "/ask",
-        json={"question": "Give hemoglobin level", "session_id": "test-session"},
+        json={"question": "Give hemoglobin level", "session_id": "test-session-0001"},
     )
 
     assert response.status_code == 200
@@ -287,7 +287,7 @@ def test_api_resolves_contextual_followup_before_patient_ambiguity_gate(monkeypa
     monkeypatch.setattr(main_module, "answer_question", fake_answer_question)
     response = client.post("/ask", json={
         "question": "from the uploaded records",
-        "session_id": "test-session",
+        "session_id": "test-session-0001",
         "document_ids": ["doc-a", "doc-b"],
         "conversation_history": [
             {"role": "user", "content": "What is Patient A's hemoglobin level?"},
@@ -326,7 +326,7 @@ def test_upload_reports_configured_page_limit_without_indexing(tmp_path, monkeyp
     response = client.post(
         "/upload",
         files={"file": ("long-report.pdf", b"%PDF-1.4 test", "application/pdf")},
-        data={"session_id": "test-session"},
+        data={"session_id": "test-session-0001"},
     )
 
     assert response.status_code == 422
@@ -334,15 +334,40 @@ def test_upload_reports_configured_page_limit_without_indexing(tmp_path, monkeyp
     assert list(tmp_path.iterdir()) == []
 
 
-def test_documents_uses_same_session_truncation_as_upload(monkeypatch):
-    """/upload stores sessions truncated to 64 chars; /documents must look them up the same way."""
+import pytest
+
+
+@pytest.mark.parametrize("bad", ["", "global", "short", "s" * 65, "a b c d e f g h i j", "x" * 15 + "/", "../" * 6])
+def test_invalid_session_ids_are_rejected_not_rewritten(monkeypatch, bad):
+    """No shared default session, no truncation or character rewriting that could merge two IDs."""
     import app.main as main_module
 
     monkeypatch.setattr(main_module, "APP_API_TOKEN", "")
-    seen = []
-    monkeypatch.setattr(main_module, "list_document_records", lambda session_id: seen.append(session_id) or [])
-    monkeypatch.setattr(main_module, "list_documents", lambda session_id: seen.append(session_id) or [])
-    long_session = "s" * 100
-    response = client.get("/documents", params={"session_id": long_session})
-    assert response.status_code == 200
-    assert seen and all(value == "s" * 64 for value in seen)
+    monkeypatch.setattr(main_module, "list_document_records", lambda session_id: pytest.fail("must not read data"))
+    monkeypatch.setattr(main_module, "list_documents", lambda session_id: pytest.fail("must not read data"))
+    assert client.get("/documents", params={"session_id": bad}).status_code == 400
+    assert client.post("/ask", json={"question": "Hb?", "session_id": bad}).status_code in (400, 422)
+    assert client.delete("/documents/doc-1", params={"session_id": bad}).status_code == 400
+    assert client.get("/document-pdf", params={"document_id": "doc-1", "session_id": bad}).status_code == 400
+
+
+def test_session_id_is_required_everywhere_data_is_touched(monkeypatch):
+    import app.main as main_module
+
+    monkeypatch.setattr(main_module, "APP_API_TOKEN", "")
+    assert client.get("/documents").status_code == 422
+    assert client.post("/ask", json={"question": "Hb?"}).status_code == 422
+    assert client.delete("/documents/doc-1").status_code == 422
+    assert client.get("/document-pdf", params={"document_id": "doc-1"}).status_code == 422
+    files = {"file": ("a.pdf", b"%PDF-1.4")}
+    assert client.post("/upload", files=files).status_code == 422
+
+
+def test_a_uuid_session_id_is_accepted(monkeypatch):
+    import app.main as main_module
+    import uuid
+
+    monkeypatch.setattr(main_module, "APP_API_TOKEN", "")
+    monkeypatch.setattr(main_module, "list_document_records", lambda session_id: [])
+    monkeypatch.setattr(main_module, "list_documents", lambda session_id: [])
+    assert client.get("/documents", params={"session_id": str(uuid.uuid4())}).status_code == 200

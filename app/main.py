@@ -3,6 +3,7 @@
 Session IDs are isolation labels, not authentication. Configure APP_API_TOKEN
 for a shared-token deployment gate and keep this service on a trusted network.
 """
+import hashlib
 import hmac
 import logging
 import os
@@ -25,7 +26,8 @@ from app.pdf_processor import process_pdf
 from app.rate_limit import limiter
 from app.storage import delete_upload, purge_expired, upload_path
 from app.text_processor import chunk_text
-from app.vector_store import add_documents, list_documents, list_document_records
+from app.vector_store import add_documents, find_upload_by_hash, list_documents, list_document_records
+from app.hybrid_retriever import patient_mentions
 from app.rag import answer_question, _resolve_contextual_followup
 
 configure_logging()
@@ -134,12 +136,13 @@ class AskRequest(BaseModel):
     document_ids: Optional[List[str]] = None
     patient_label: Optional[str] = Field(default=None, max_length=128)
     report_id: Optional[str] = Field(default=None, max_length=128)
-    session_id: str = Field(default="global", min_length=1, max_length=128)
+    session_id: str = Field(min_length=1, max_length=128)
     system1_enabled: bool = False
     system1_provider: Literal["codiv", "jevmodel", "laya"] = "codiv"
     system1_api_key: str = Field(default="", max_length=512)
     system1_threshold: float = Field(default=0.5, ge=0.0, le=1.0)
-    conversation_history: Optional[List[Dict[str, str]]] = None
+    # The UIs send the last few turns; the model sees at most 6 earlier messages.
+    conversation_history: Optional[List[Dict[str, str]]] = Field(default=None, max_length=20)
 
 
 class System1TestRequest(BaseModel):
@@ -157,6 +160,22 @@ def _enforce_rate_limit(scope: str, session_key: str, per_session: int, global_l
             detail=f"Too many {scope} requests. Please retry in {retry_after} seconds.",
             headers={"Retry-After": str(retry_after)},
         )
+
+
+# A session ID is the only thing separating one user's uploads from another's,
+# so it must be unguessable: the UIs send a random UUID4 (36 characters). IDs
+# are validated, never rewritten, so two different IDs can never collide, and
+# there is no shared default session.
+_SESSION_ID_RE = re.compile(r"^[A-Za-z0-9_-]{16,64}$")
+
+
+def _require_session_id(value: str) -> str:
+    if not _SESSION_ID_RE.match(value or ""):
+        raise HTTPException(
+            status_code=400,
+            detail="Invalid session_id: use 16-64 letters, digits, '-' or '_' (for example a random UUID).",
+        )
+    return value
 
 
 def _safe_component(value: str, label: str) -> str:
@@ -179,7 +198,7 @@ def test_system1_endpoint(req: System1TestRequest):
     from app.system1 import get_system1_adapter, System1AuthError, System1QuotaError, System1Error
     _enforce_rate_limit(
         "system1-test",
-        _safe_component(req.session_id, "session_id")[:64],
+        _safe_component(req.session_id, "session_id")[:64],  # rate-limit key only; no data access
         config.RATE_LIMIT_SYSTEM1_TEST_PER_SESSION,
         config.RATE_LIMIT_SYSTEM1_TEST_GLOBAL,
     )
@@ -199,9 +218,9 @@ def test_system1_endpoint(req: System1TestRequest):
 
 
 @app.post("/upload", dependencies=[Depends(require_app_token)])
-async def upload_document(file: UploadFile = File(...), session_id: str = Form("global"), patient_label: str = Form("")):
+async def upload_document(file: UploadFile = File(...), session_id: str = Form(...), patient_label: str = Form("")):
     filename = _safe_component(file.filename or "", "filename")
-    safe_session = _safe_component(session_id, "session_id")[:64]
+    safe_session = _require_session_id(session_id)
     patient_label = (patient_label or "").strip()
     if len(patient_label) > 128:
         raise HTTPException(status_code=400, detail="Patient label must be 128 characters or fewer")
@@ -218,6 +237,7 @@ async def upload_document(file: UploadFile = File(...), session_id: str = Form("
     final_path = os.path.join(UPLOAD_DIR, f"{safe_session}_{document_id}_{filename}")
     temp_path = final_path + ".uploading"
     total = 0
+    digest = hashlib.sha256()
     try:
         with open(temp_path, "wb") as buffer:
             while True:
@@ -227,21 +247,40 @@ async def upload_document(file: UploadFile = File(...), session_id: str = Form("
                 total += len(block)
                 if total > MAX_UPLOAD_BYTES:
                     raise HTTPException(status_code=413, detail="PDF exceeds the configured upload limit")
+                digest.update(block)
                 buffer.write(block)
 
         with open(temp_path, "rb") as uploaded:
             if uploaded.read(5) != b"%PDF-":
                 raise HTTPException(status_code=400, detail="File does not have a valid PDF header")
 
+        # The same file twice in one session only duplicates every search hit.
+        content_sha256 = digest.hexdigest()
+        existing = find_upload_by_hash(safe_session, content_sha256)
+        if existing:
+            return {
+                "message": "This file is already uploaded in this session",
+                "duplicate": True,
+                "document_id": existing["document_id"],
+                "filename": existing["document_name"],
+                "patient_label": existing["patient_label"],
+                "chunks": 0,
+                "pages_processed": 0,
+            }
+
         pages = process_pdf(temp_path, filename, max_pages=MAX_PDF_PAGES)
         chunks = chunk_text(pages)
         if not chunks:
             raise HTTPException(status_code=422, detail="No readable text found in the PDF")
 
-        add_documents(chunks, safe_session, document_id=document_id, patient_label=patient_label)
+        add_documents(
+            chunks, safe_session, document_id=document_id,
+            patient_label=patient_label, content_sha256=content_sha256,
+        )
         os.replace(temp_path, final_path)
         return {
             "message": "Upload processed",
+            "duplicate": False,
             "document_id": document_id,
             "filename": filename,
             "patient_label": patient_label.strip() or "unspecified",
@@ -262,10 +301,10 @@ async def upload_document(file: UploadFile = File(...), session_id: str = Form("
 
 
 @app.get("/document-pdf", dependencies=[Depends(require_app_token)])
-def get_document_pdf(document_id: str, session_id: str = "global"):
+def get_document_pdf(document_id: str, session_id: str):
     """Serve a PDF by unique upload ID, never by a potentially duplicated filename."""
     safe_id = _safe_component(document_id, "document_id")
-    safe_session = _safe_component(session_id, "session_id")[:64]
+    safe_session = _require_session_id(session_id)
     record = next(
         (item for item in list_document_records(safe_session) if item["document_id"] == safe_id),
         None,
@@ -302,7 +341,7 @@ def ask_question_endpoint(req: AskRequest):
         ):
             conversation_history = conversation_history[:-1]
     question = _resolve_contextual_followup(question, conversation_history)
-    session_id = _safe_component(req.session_id, "session_id")[:64]
+    session_id = _require_session_id(req.session_id)
     _enforce_rate_limit("ask", session_id, config.RATE_LIMIT_ASK_PER_SESSION, config.RATE_LIMIT_ASK_GLOBAL)
     if req.document_names is not None and len(req.document_names) > 100:
         raise HTTPException(status_code=400, detail="Too many document filters")
@@ -364,7 +403,10 @@ def ask_question_endpoint(req: AskRequest):
         if (req.document_ids and record.get("document_id") in req.document_ids)
         or (req.document_names and record.get("document_name") in req.document_names)
     ]
-    patient_in_q = bool(re.search(r"\b(Patient\s+[A-Za-z0-9_-]+|(?:Mr\.|Ms\.|Mrs\.|Dr\.)\s+[A-Za-z]+)\b", question, re.I))
+    patient_in_q = bool(
+        patient_mentions(question)
+        or re.search(r"\b(?:Mr\.|Ms\.|Mrs\.|Dr\.)\s+[A-Za-z]+\b", question, re.I)
+    )
     report_in_q = bool(re.search(r"\b(?:report|accession|reg(?:istration)?\.?)\b\s*(?:id|no|number|#)?\s*[:#-]?\s*[A-Za-z0-9_-]+", question, re.I))
     test_match = re.search(r"\b(hemoglobin|haemoglobin|hgb|hb|platelets?|glucose|cholesterol|potassium|sodium|wbc|rbc|creatinine|calcium|bilirubin|hba1c)\b", question, re.IGNORECASE)
 
@@ -430,16 +472,15 @@ def ask_question_endpoint(req: AskRequest):
 
 
 @app.get("/documents", dependencies=[Depends(require_app_token)])
-def get_documents(session_id: str = "global"):
-    # Truncate exactly as /upload does, so long session IDs see their uploads.
-    safe_session = _safe_component(session_id, "session_id")[:64]
+def get_documents(session_id: str):
+    safe_session = _require_session_id(session_id)
     return {"documents": list_documents(safe_session), "records": list_document_records(safe_session)}
 
 
 @app.delete("/documents/{document_id}", dependencies=[Depends(require_app_token)])
-def delete_document_endpoint(document_id: str, session_id: str = "global"):
+def delete_document_endpoint(document_id: str, session_id: str):
     """Delete one upload (indexed chunks and stored PDF) from this session only."""
-    safe_session = _safe_component(session_id, "session_id")[:64]
+    safe_session = _require_session_id(session_id)
     if document_id.startswith("legacy:"):
         raise HTTPException(
             status_code=400,

@@ -60,7 +60,7 @@ def test_rate_limit_of_zero_disables_the_check():
 def test_ask_returns_429_with_retry_after_when_session_limit_hit(monkeypatch):
     monkeypatch.setattr(main_module, "APP_API_TOKEN", "")
     monkeypatch.setattr(config, "RATE_LIMIT_ASK_PER_SESSION", 2)
-    payload = {"question": "What is the hemoglobin?", "session_id": "rl-session"}
+    payload = {"question": "What is the hemoglobin?", "session_id": "rl-session-000001"}
     # No documents selected: cheap NO_SELECTION answers, but still rate limited.
     assert client.post("/ask", json=payload).status_code == 200
     assert client.post("/ask", json=payload).status_code == 200
@@ -68,15 +68,15 @@ def test_ask_returns_429_with_retry_after_when_session_limit_hit(monkeypatch):
     assert blocked.status_code == 429
     assert int(blocked.headers["Retry-After"]) >= 1
     # A different session still works.
-    assert client.post("/ask", json={**payload, "session_id": "other"}).status_code == 200
+    assert client.post("/ask", json={**payload, "session_id": "other-session-0001"}).status_code == 200
 
 
 def test_ask_global_limit_caps_all_sessions(monkeypatch):
     monkeypatch.setattr(main_module, "APP_API_TOKEN", "")
     monkeypatch.setattr(config, "RATE_LIMIT_ASK_GLOBAL", 2)
-    for session in ("a", "b"):
+    for session in ("session-a-0000001", "session-b-0000001"):
         assert client.post("/ask", json={"question": "Hb?", "session_id": session}).status_code == 200
-    assert client.post("/ask", json={"question": "Hb?", "session_id": "c"}).status_code == 429
+    assert client.post("/ask", json={"question": "Hb?", "session_id": "session-c-0000001"}).status_code == 429
 
 
 def test_system1_test_endpoint_is_rate_limited(monkeypatch):
@@ -106,7 +106,7 @@ def test_ask_maps_provider_auth_error_to_401(monkeypatch):
         raise ProviderAuthError("Incorrect API key provided")
 
     monkeypatch.setattr(main_module, "answer_question", fail)
-    response = client.post("/ask", json={"question": "What is the hemoglobin?", "document_ids": ["d1"], "session_id": "s"})
+    response = client.post("/ask", json={"question": "What is the hemoglobin?", "document_ids": ["d1"], "session_id": "session-s-0000001"})
     assert response.status_code == 401
     assert "rejected the System 2 API key" in response.json()["detail"]
 
@@ -168,12 +168,12 @@ def test_delete_upload_removes_chunks_and_file_only_in_own_session(real_collecti
 def test_delete_endpoint(real_collection, tmp_path, monkeypatch):
     monkeypatch.setattr(main_module, "APP_API_TOKEN", "")
     monkeypatch.setattr(main_module, "UPLOAD_DIR", str(tmp_path))
-    _index("sess-a", "a.pdf", "doc-a")
-    assert client.delete("/documents/doc-a", params={"session_id": "sess-b"}).status_code == 404
-    ok = client.delete("/documents/doc-a", params={"session_id": "sess-a"})
+    _index("sess-a-0000000001", "a.pdf", "doc-a")
+    assert client.delete("/documents/doc-a", params={"session_id": "sess-b-0000000001"}).status_code == 404
+    ok = client.delete("/documents/doc-a", params={"session_id": "sess-a-0000000001"})
     assert ok.status_code == 200 and ok.json()["document_id"] == "doc-a"
-    assert client.delete("/documents/doc-a", params={"session_id": "sess-a"}).status_code == 404
-    assert client.delete("/documents/legacy:a.pdf", params={"session_id": "sess-a"}).status_code == 400
+    assert client.delete("/documents/doc-a", params={"session_id": "sess-a-0000000001"}).status_code == 404
+    assert client.delete("/documents/legacy:a.pdf", params={"session_id": "sess-a-0000000001"}).status_code == 400
 
 
 def test_delete_endpoint_requires_token_when_configured(monkeypatch):
@@ -283,3 +283,26 @@ def test_metrics_never_store_question_or_answer_text(tmp_path, monkeypatch):
     RagMetrics.log_metrics("secret question about Patient Z", "secret answer", [{"text": "doc"}], 0.2)
     content = (tmp_path / "metrics_log.jsonl").read_text()
     assert "secret" not in content and "Patient Z" not in content
+
+
+# ───────────────────────────── cross-session isolation ───────────────────────
+
+def test_another_session_cannot_list_view_ask_about_or_delete_an_upload(real_collection, tmp_path, monkeypatch):
+    """End to end on a real Chroma collection: B never reaches A's upload by any route."""
+    monkeypatch.setattr(main_module, "APP_API_TOKEN", "")
+    monkeypatch.setattr(main_module, "UPLOAD_DIR", str(tmp_path))
+    owner, intruder = str(uuid.uuid4()), str(uuid.uuid4())
+    _index(owner, "a.pdf", "doc-a")
+    open(upload_path(str(tmp_path), owner, "doc-a", "a.pdf"), "wb").write(b"%PDF-1.4")
+
+    listed = client.get("/documents", params={"session_id": intruder}).json()
+    assert listed == {"documents": [], "records": []}
+    assert client.get("/document-pdf", params={"document_id": "doc-a", "session_id": intruder}).status_code == 404
+    asked = client.post("/ask", json={"question": "What is the hemoglobin?", "document_ids": ["doc-a"], "session_id": intruder})
+    assert asked.status_code == 404
+    assert client.delete("/documents/doc-a", params={"session_id": intruder}).status_code == 404
+    assert vector_store.search_documents("hemoglobin", intruder) == []
+
+    # The owner still has everything.
+    assert [r["document_id"] for r in client.get("/documents", params={"session_id": owner}).json()["records"]] == ["doc-a"]
+    assert client.get("/document-pdf", params={"document_id": "doc-a", "session_id": owner}).status_code == 200

@@ -11,7 +11,7 @@ from app.pdf_processor import PDF_MAGIC, process_pdf, sanitize_filename
 from app.rate_limit import limiter
 from app.storage import delete_upload, purge_expired, upload_path
 from app.text_processor import chunk_text
-from app.vector_store import add_documents, list_documents, list_document_records
+from app.vector_store import add_documents, file_sha256, find_upload_by_hash, list_documents, list_document_records
 from app.rag import answer_question
 from app.system1 import get_system1_adapter
 from app.faq_content import show_faq_dialog
@@ -149,18 +149,29 @@ with st.sidebar:
     if st.button("Load Demo Report (Hemoglobin Lab)", use_container_width=True):
         demo_path = os.path.join("sample_documents", "hemoglobin-report-format.pdf")
         if os.path.exists(demo_path):
-            with st.spinner("Indexing demo document..."):
-                pages = process_pdf(demo_path, "hemoglobin-report-format.pdf")
-                chunks = chunk_text(pages)
-                add_documents(chunks, st.session_state.session_id, patient_label="Demo Patient")
-                st.success("Demo report loaded successfully.")
+            with open(demo_path, "rb") as demo_file:
+                demo_sha256 = file_sha256(demo_file.read())
+            if find_upload_by_hash(st.session_state.session_id, demo_sha256):
+                st.info("The demo report is already loaded.")
+            else:
+                with st.spinner("Indexing demo document..."):
+                    pages = process_pdf(demo_path, "hemoglobin-report-format.pdf")
+                    chunks = chunk_text(pages)
+                    add_documents(
+                        chunks, st.session_state.session_id,
+                        patient_label="Demo Patient", content_sha256=demo_sha256,
+                    )
+                    st.success("Demo report loaded successfully.")
 
     uploaded_files = st.file_uploader(
         "Upload PDF files",
         type=["pdf"],
         accept_multiple_files=True,
         label_visibility="collapsed",
-        help=f"Select as many PDFs as you need. Each file must be {MAX_UPLOAD_BYTES // (1024 * 1024)}MB or smaller."
+        help=f"Select as many PDFs as you need. Each file must be {MAX_UPLOAD_BYTES // (1024 * 1024)}MB or smaller.",
+        # A new key empties the box after an upload, so the same files are not
+        # submitted again by a second click.
+        key=f"pdf_uploader_{st.session_state.setdefault('uploader_nonce', 0)}",
     )
     max_file_bytes = MAX_UPLOAD_BYTES
     if uploaded_files:
@@ -175,6 +186,7 @@ with st.sidebar:
             st.caption(f"{len(uploaded_files)} PDF(s) selected · {total_mb:.1f} MB total")
             if st.button("Upload Selected PDFs", use_container_width=True):
                 succeeded = []
+                skipped = []
                 failed = []
                 progress = st.progress(0, text="Preparing uploads...")
                 for index, uploaded_file in enumerate(uploaded_files, start=1):
@@ -200,6 +212,10 @@ with st.sidebar:
                         if not data_bytes.startswith(PDF_MAGIC):
                             raise ValueError("File does not have a valid PDF header.")
                         display_name = safe_name
+                        content_sha256 = file_sha256(data_bytes)
+                        if find_upload_by_hash(st.session_state.session_id, content_sha256):
+                            skipped.append(safe_name)
+                            continue
                         document_id = uuid.uuid4().hex
                         file_path = upload_path(UPLOAD_DIR, st.session_state.session_id, document_id, safe_name)
                         with open(file_path, "wb") as f:
@@ -211,7 +227,10 @@ with st.sidebar:
                         chunks = chunk_text(pages)
                         if not chunks:
                             raise ValueError("No text chunks could be created from this PDF.")
-                        add_documents(chunks, st.session_state.session_id, document_id=document_id)
+                        add_documents(
+                            chunks, st.session_state.session_id,
+                            document_id=document_id, content_sha256=content_sha256,
+                        )
                         succeeded.append(safe_name)
                     except Exception as exc:
                         if file_path and os.path.exists(file_path):
@@ -224,8 +243,12 @@ with st.sidebar:
                 progress.empty()
                 if succeeded:
                     st.success(f"Processed {len(succeeded)} PDF(s): " + ", ".join(succeeded))
+                if skipped:
+                    st.info("Already uploaded in this session, skipped: " + ", ".join(skipped))
                 if failed:
                     st.error("Some files failed:\n" + "\n".join(failed))
+                if not failed:
+                    st.session_state.uploader_nonce += 1
                 if succeeded:
                     st.rerun()
 
@@ -332,7 +355,8 @@ with tab1:
                     with st.spinner("Routing query, retrieving context, generating response..."):
                         recent_history = [
                             {"role": m["role"], "content": m["content"]}
-                            for m in st.session_state.messages[-4:]
+                            # The current question plus the 3 previous exchanges.
+                            for m in st.session_state.messages[-7:]
                             if m.get("role") in {"user", "assistant"}
                         ]
                         try:

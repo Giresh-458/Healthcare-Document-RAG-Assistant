@@ -45,6 +45,33 @@ def _where_clause(
     return clauses[0] if len(clauses) == 1 else {"$and": clauses}
 
 
+# Words that follow "Patient" in form fields and prose ("Patient label: Patient A",
+# "Patient name", "patient was admitted") but are not a patient. Reading them
+# as a second patient made every page look like a mixed-patient page, so the
+# patient filter dropped them all. A single letter is never listed: "Patient A".
+NOT_A_PATIENT = frozenset({
+    "id", "ids", "identifier", "identity", "name", "names", "label", "labels",
+    "record", "records", "history", "details", "detail", "info", "information",
+    "data", "report", "reports", "summary", "no", "num", "number", "age", "sex",
+    "gender", "dob", "note", "notes", "scope", "education", "instructions",
+    "consent", "care", "safety", "portal", "result", "results", "file", "files",
+    "level", "levels", "type", "status", "code", "mrn", "uhid", "address",
+    "contact", "phone", "email", "is", "was", "has", "had", "have", "does",
+    "did", "with", "without", "and", "or", "of", "for", "in", "on", "to", "at",
+    "from", "the", "who", "whose", "should", "must", "may",
+})
+_PATIENT_MENTION = re.compile(r"\bPatient[\s_-]+([A-Za-z0-9_-]+)\b", re.I)
+
+
+def patient_mentions(text: str) -> List[str]:
+    """Patient names written as "Patient X" in ``text``, form-field words excluded."""
+    return [
+        f"Patient {match.group(1)}"
+        for match in _PATIENT_MENTION.finditer(str(text or ""))
+        if match.group(1).casefold() not in NOT_A_PATIENT
+    ]
+
+
 def _scope_phrase_matches(value: str, phrase: str) -> bool:
     """Match a scope phrase across spaces, underscores, or hyphens."""
     if not value or not phrase:
@@ -76,10 +103,7 @@ def filter_patient_chunks(chunks: List[Dict], patient_query: Optional[str]) -> L
             chunk_identities.add(label)
 
         text = str(chunk.get("text", "") or "")
-        for match in re.finditer(r"\bPatient[\s_-]+([A-Za-z0-9_-]+)\b", text, re.I):
-            token = match.group(1)
-            if token.casefold() not in {"id", "name", "record", "history", "details"}:
-                chunk_identities.add(f"Patient {token}")
+        chunk_identities.update(patient_mentions(text))
         for match in re.finditer(r"\b((?:Mr\.|Ms\.|Mrs\.|Dr\.)\s+[A-Za-z]+(?:\s+[A-Za-z]+)?)\b", text, re.I):
             chunk_identities.add(match.group(1).strip())
 

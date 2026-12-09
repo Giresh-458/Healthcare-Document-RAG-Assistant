@@ -287,7 +287,9 @@ with st.sidebar:
                     data = {"session_id": st.session_state.session_id, "patient_label": "Demo Patient"}
                     try:
                         res = requests.post(f"{API_URL}/upload", files=files, data=data, headers=_api_headers(), timeout=60)
-                        if res.status_code == 200:
+                        if res.status_code == 200 and res.json().get("duplicate"):
+                            st.info("The demo report is already loaded.")
+                        elif res.status_code == 200:
                             st.success("Demo report loaded successfully.")
                         else:
                             st.error(f"Upload error: {res.text}")
@@ -304,7 +306,10 @@ with st.sidebar:
         type=["pdf"],
         accept_multiple_files=True,
         label_visibility="collapsed",
-        help="Select as many PDFs as you need. Each file must be 5MB or smaller."
+        help="Select as many PDFs as you need. Each file must be 5MB or smaller.",
+        # A new key empties the box after an upload, so the same files are not
+        # submitted again by a second click.
+        key=f"pdf_uploader_{st.session_state.setdefault('uploader_nonce', 0)}",
     )
     max_file_bytes = 5 * 1024 * 1024
     if uploaded_files:
@@ -315,6 +320,7 @@ with st.sidebar:
             st.caption(f"{len(uploaded_files)} PDF(s) selected · {sum(file.size for file in uploaded_files) / (1024 * 1024):.1f} MB total")
             if st.button("Upload Selected PDFs", use_container_width=True):
                 succeeded = []
+                skipped = []
                 failed = []
                 progress = st.progress(0, text="Preparing uploads...")
                 for index, uploaded_file in enumerate(uploaded_files, start=1):
@@ -332,7 +338,9 @@ with st.sidebar:
                             headers=_api_headers(),
                             timeout=120,
                         )
-                        if res.status_code == 200:
+                        if res.status_code == 200 and res.json().get("duplicate"):
+                            skipped.append(uploaded_file.name)
+                        elif res.status_code == 200:
                             succeeded.append(uploaded_file.name)
                         else:
                             try:
@@ -346,8 +354,12 @@ with st.sidebar:
                 progress.empty()
                 if succeeded:
                     st.success(f"Uploaded {len(succeeded)} PDF(s): " + ", ".join(succeeded))
+                if skipped:
+                    st.info("Already uploaded in this session, skipped: " + ", ".join(skipped))
                 if failed:
                     st.error("Some uploads failed:\n" + "\n".join(failed))
+                if not failed:
+                    st.session_state.uploader_nonce += 1
                 if succeeded:
                     st.rerun()
 
@@ -551,7 +563,8 @@ with tab1:
                     with st.spinner("Retrieving evidence, evaluating System 1 gate, generating answer..."):
                         recent_history = [
                             {"role": m["role"], "content": m["content"]}
-                            for m in st.session_state.messages[-4:]
+                            # The current question plus the 3 previous exchanges.
+                            for m in st.session_state.messages[-7:]
                             if m.get("role") in {"user", "assistant"}
                         ]
                         payload = {

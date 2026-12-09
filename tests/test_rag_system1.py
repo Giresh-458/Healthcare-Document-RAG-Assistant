@@ -106,7 +106,7 @@ def test_api_ask_endpoint_rejects_enabled_system1_with_missing_key(monkeypatch):
             "system1_enabled": True,
             "system1_provider": "codiv",
             "system1_api_key": "",
-            "session_id": "test-session",
+            "session_id": "test-session-0001",
             "document_ids": ["doc-a"],
         }
     )
@@ -360,7 +360,7 @@ def test_api_ask_endpoint_with_system1(monkeypatch):
             "system1_enabled": True,
             "system1_provider": "codiv",
             "system1_api_key": "codiv-test-key",
-            "session_id": "test-session",
+            "session_id": "test-session-0001",
             "document_ids": ["doc-a"],
         }
     )

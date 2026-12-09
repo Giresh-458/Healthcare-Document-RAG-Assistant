@@ -18,7 +18,6 @@ chroma_client = chromadb.PersistentClient(path=CHROMA_DIR)
 collection = chroma_client.get_or_create_collection(name="healthcare_documents")
 _embeddings_instance = None
 
-
 def get_embeddings_model():
     """Load the optional embedding dependency and model only when retrieval needs it."""
     global _embeddings_instance
@@ -69,8 +68,13 @@ def add_documents(
     session_id: str = "global",
     document_id: Optional[str] = None,
     patient_label: str = "",
+    content_sha256: str = "",
 ):
-    """Index one upload under a unique ID; same-name uploads never replace each other."""
+    """Index one upload under a unique ID; same-name uploads never replace each other.
+
+    ``content_sha256`` (the PDF's SHA-256) lets ``find_upload_by_hash`` spot a
+    second upload of the same file in the same session.
+    """
     if not chunks:
         return
     document_name = chunks[0]["metadata"]["document_name"]
@@ -105,6 +109,8 @@ def add_documents(
             # Used by retention purges (RETENTION_DAYS).
             "uploaded_at": uploaded_at,
         })
+        if content_sha256:
+            metadata["content_sha256"] = content_sha256
         metadatas.append(metadata)
         texts.append(chunk["text"])
         ids.append(_chunk_id(session_id, document_id, int(metadata["page"]), index))
@@ -112,6 +118,34 @@ def add_documents(
     # Embed before writing, so embedding failures do not leave a partial upload.
     vectors = get_embeddings_model().embed_documents(texts)
     collection.upsert(ids=ids, embeddings=vectors, metadatas=metadatas, documents=texts)
+
+
+def file_sha256(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def find_upload_by_hash(session_id: str, content_sha256: str) -> Optional[Dict]:
+    """The upload in ``session_id`` with this file content, if there is one.
+
+    Scoped to one session: another session's identical file is never reported.
+    Uploads indexed before fingerprints were stored are not detected.
+    """
+    if not content_sha256:
+        return None
+    found = collection.get(
+        where={"$and": [{"session_id": session_id}, {"content_sha256": content_sha256}]},
+        include=["metadatas"],
+        limit=1,
+    )
+    metadatas = found.get("metadatas") or []
+    if not metadatas:
+        return None
+    meta = metadatas[0] or {}
+    return {
+        "document_id": meta.get("document_id", ""),
+        "document_name": meta.get("document_name", ""),
+        "patient_label": meta.get("patient_label") or "unspecified",
+    }
 
 
 def search_documents(question: str, session_id: str = "global") -> List[Dict]:

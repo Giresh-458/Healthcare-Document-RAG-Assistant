@@ -4,7 +4,7 @@ import time
 from typing import Any, Dict, Optional, List
 
 from langchain_core.messages import AIMessage, HumanMessage, SystemMessage
-from app.hybrid_retriever import HybridRetriever, filter_patient_chunks
+from app.hybrid_retriever import HybridRetriever, filter_patient_chunks, patient_mentions
 from app.metrics import RagMetrics
 from app.query_router import QueryRouter
 from app.config import (
@@ -14,6 +14,7 @@ from app.config import (
     OPENAI_CHAT_MODEL,
     TOP_K,
 )
+from app.grounding import ungrounded_numbers, warning_for as grounding_warning
 from app.schemas import MedicalAnswer
 from app.system1 import evaluate_evidence_sufficiency, DecisionResult, DEFAULT_SUFFICIENCY_THRESHOLD
 
@@ -119,9 +120,9 @@ def _extract_target_patient(
             if p and p != "unspecified" and re.search(rf"\b{re.escape(p)}\b", question, re.I):
                 return p
 
-    match = re.search(r"\b(Patient\s+[A-Za-z0-9_-]+)\b", question, re.I)
-    if match:
-        return match.group(1).strip()
+    mentions = patient_mentions(question)
+    if mentions:
+        return mentions[0]
 
     match = re.search(r"\b((?:Mr\.|Ms\.|Mrs\.|Dr\.)\s+[A-Za-z]+(?:\s+[A-Za-z]+)?)\b", question, re.I)
     if match:
@@ -145,9 +146,9 @@ def _extract_target_patient(
                 for p in candidate_patients:
                     if p and p != "unspecified" and re.search(rf"\b{re.escape(p)}\b", content, re.I):
                         return p
-            match = re.search(r"\b(Patient\s+[A-Za-z0-9_-]+)\b", content, re.I)
-            if match:
-                return match.group(1).strip()
+            mentions = patient_mentions(content)
+            if mentions:
+                return mentions[0]
             match = re.search(r"\b((?:Mr\.|Ms\.|Mrs\.|Dr\.)\s+[A-Za-z]+(?:\s+[A-Za-z]+)?)\b", content, re.I)
             if match:
                 return match.group(1).strip()
@@ -629,6 +630,40 @@ def _all_reference_range_candidates(
     }
 
 
+_SCOPE_QUESTION = re.compile(r"Which patient's or report's", re.IGNORECASE)
+
+
+def _answer_to_scope_question(
+    current: str,
+    conversation_history: Optional[List[Dict[str, str]]],
+) -> Optional[str]:
+    """Join a reply such as "patient a" to the question that prompted "Which patient?".
+
+    Only when the assistant's last message asked which patient or report, and the
+    reply names one (a "Patient X" label, a titled name, or a report ID) and
+    asks nothing new itself. Otherwise the reply is treated as its own question.
+    """
+    history = list(conversation_history or [])
+    if len(history) < 2 or not current:
+        return None
+    asked, previous = history[-1], history[-2]
+    if asked.get("role") != "assistant" or not _SCOPE_QUESTION.search(str(asked.get("content", "") or "")):
+        return None
+    if previous.get("role") != "user":
+        return None
+    original = str(previous.get("content", "") or "").strip().rstrip(" .!?")
+    if not original or len(current.split()) > 8 or _extract_clinical_test(current):
+        return None
+    names_scope = (
+        patient_mentions(current)
+        or re.search(r"\b(?:Mr\.|Ms\.|Mrs\.|Dr\.)\s+[A-Za-z]+", current, re.IGNORECASE)
+        or re.search(r"\b[A-Za-z0-9_-]*\d[A-Za-z0-9_-]*\b", current)
+    )
+    if not names_scope:
+        return None
+    return f"{original} for {current.rstrip(' .!?')}"
+
+
 def _resolve_contextual_followup(
     question: str,
     conversation_history: Optional[List[Dict[str, str]]] = None,
@@ -640,6 +675,9 @@ def _resolve_contextual_followup(
     measurement or healthcare-record topic; never infer patient identity here.
     """
     current = (question or "").strip()
+    scope_reply = _answer_to_scope_question(current, conversation_history)
+    if scope_reply:
+        return scope_reply
     context_only = re.fullmatch(
         r"(?:(?:from|in|using|based on)\s+)?(?:the\s+)?"
         r"(?:uploaded|selected|available)\s+(?:records?|reports?|documents?)"
@@ -915,7 +953,9 @@ def answer_question(
 
     distinct_patients = set(candidate_patients)
     for chunk in relevant_chunks:
-        for p_match in re.finditer(r"\b(Patient\s+[A-Za-z0-9_-]+|(?:Mr\.|Ms\.|Mrs\.|Dr\.)\s+[A-Za-z]+)\b", chunk.get("text", ""), re.I):
+        for mention in patient_mentions(chunk.get("text", "")):
+            distinct_patients.add(mention.title())
+        for p_match in re.finditer(r"\b((?:Mr\.|Ms\.|Mrs\.|Dr\.)\s+[A-Za-z]+)\b", chunk.get("text", ""), re.I):
             distinct_patients.add(p_match.group(1).strip().title())
         doc_name = chunk.get("metadata", {}).get("document_name", "")
         fn_match = re.search(r"\b(patient[_-][a-z0-9]+)\b", doc_name, re.I)
@@ -959,7 +999,7 @@ def answer_question(
                     c.get("metadata", {}).get("patient_label")
                     and c.get("metadata", {}).get("patient_label", "").casefold() != "unspecified"
                 )
-                or re.search(r"\bPatient[\s_-]+[A-Za-z0-9_-]+\b", c.get("text", ""), re.I)
+                or patient_mentions(c.get("text", ""))
                 or re.search(r"\b(?:Mr\.|Ms\.|Mrs\.|Dr\.)\s+[A-Za-z]+", c.get("text", ""), re.I)
                 or re.search(r"\bpatient[_-][a-z0-9]+\b", c.get("metadata", {}).get("document_name", ""), re.I)
                 for c in relevant_chunks
@@ -1215,6 +1255,15 @@ def answer_question(
         answer_text = response.content
         structured_data = {"confidence": "unknown", "medical_entities": [], "requires_doctor_review": True}
 
+    # Numbers the model states must come from the evidence it was given.
+    model_answer = answer_text
+    missing_numbers = ungrounded_numbers(answer_text, context_text, question)
+    if missing_numbers:
+        structured_data["ungrounded_numbers"] = missing_numbers
+        structured_data["confidence"] = "low"
+        structured_data["requires_doctor_review"] = True
+        answer_text = f"{answer_text}{grounding_warning(missing_numbers)}"
+
     if system1_decision_dict:
         structured_data["system1_decision"] = system1_decision_dict
 
@@ -1226,7 +1275,7 @@ def answer_question(
             seen.add(key)
             sources.append(source)
     latency = round(time.time() - start_time, 2)
-    metrics = RagMetrics.log_metrics(question, answer_text, relevant_chunks, latency)
+    metrics = RagMetrics.log_metrics(question, model_answer, relevant_chunks, latency)
     if system1_decision_dict:
         metrics["system1_decision"] = system1_decision_dict
 

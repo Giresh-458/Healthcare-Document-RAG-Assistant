@@ -70,7 +70,7 @@ def test_01_empty_chat_context_selection_returns_selection_required():
         json={
             "question": "What is the hemoglobin level?",
             "document_ids": [],  # Explicit empty selection
-            "session_id": "test-session",
+            "session_id": "test-session-0001",
         },
     )
     assert resp.status_code == 200
@@ -311,7 +311,7 @@ def test_09_stale_or_invalid_document_id_does_not_broaden_search(monkeypatch):
         json={
             "question": "What is the hemoglobin level?",
             "document_ids": ["stale-or-deleted-id"],
-            "session_id": "test-session",
+            "session_id": "test-session-0001",
         },
     )
     assert resp.status_code == 404
@@ -946,7 +946,7 @@ def test_32_bm25_cache_thread_safe_concurrent_access(monkeypatch):
     monkeypatch.setattr("app.hybrid_retriever.HybridRetriever.get_all_chunks", lambda *a, **kw: chunks)
     
     def search_worker(query):
-        return HybridRetriever.search(query, top_k=3, session_id="test-session", document_ids=["doc-0"])
+        return HybridRetriever.search(query, top_k=3, session_id="test-session-0001", document_ids=["doc-0"])
 
     with concurrent.futures.ThreadPoolExecutor(max_workers=5) as executor:
         futures = [executor.submit(search_worker, f"hemoglobin query {i}") for i in range(20)]
