@@ -106,6 +106,18 @@ def test_successful_login_resets_the_failure_counter(monkeypatch):
             auth.authenticate("alice", "wrong password!!")
 
 
+def test_enable_user_clears_a_lockout(monkeypatch):
+    monkeypatch.setattr(config, "AUTH_MAX_FAILED_ATTEMPTS", 2)
+    auth.create_user("alice", PASSWORD)
+    for _ in range(2):
+        with pytest.raises((auth.InvalidCredentials, auth.AccountLocked)):
+            auth.authenticate("alice", "wrong password!!")
+    with pytest.raises(auth.AccountLocked):
+        auth.authenticate("alice", PASSWORD)
+    assert auth.set_disabled("alice", False)
+    assert auth.authenticate("alice", PASSWORD).username == "alice"
+
+
 def test_disabled_user_cannot_sign_in_or_use_tokens():
     user = auth.create_user("alice", PASSWORD)
     token = auth.issue_token(user)
@@ -113,6 +125,50 @@ def test_disabled_user_cannot_sign_in_or_use_tokens():
     with pytest.raises(auth.InvalidCredentials):
         auth.authenticate("alice", PASSWORD)
     assert auth.verify_token(token) is None
+
+
+def test_password_hashing_never_runs_while_holding_the_shared_lock(monkeypatch):
+    """scrypt under the lock let a flood of logins stall every authenticated request."""
+    user = auth.create_user("alice", PASSWORD)
+    real_verify = auth.verify_password
+    held = []
+
+    def watching_verify(password, stored):
+        held.append(auth._LOCK.locked())
+        return real_verify(password, stored)
+
+    monkeypatch.setattr(auth, "verify_password", watching_verify)
+    auth.authenticate("alice", PASSWORD)
+    with pytest.raises(auth.InvalidCredentials):
+        auth.authenticate("alice", "wrong password!!")
+    with pytest.raises(auth.InvalidCredentials):
+        auth.authenticate("nobody", PASSWORD)  # unknown user: dummy hash
+    auth.change_password(user, PASSWORD, "another long passphrase")
+    assert held and not any(held)
+
+
+def test_concurrent_wrong_guesses_are_all_counted(monkeypatch):
+    import threading
+
+    monkeypatch.setattr(config, "AUTH_MAX_FAILED_ATTEMPTS", 6)
+    auth.create_user("alice", PASSWORD)
+    results = []
+
+    def guess():
+        try:
+            auth.authenticate("alice", "wrong password!!")
+        except auth.AuthError as exc:
+            results.append(type(exc).__name__)
+
+    threads = [threading.Thread(target=guess) for _ in range(6)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+    # Six simultaneous guesses must reach the limit, not undercount it.
+    with pytest.raises(auth.AccountLocked):
+        auth.authenticate("alice", PASSWORD)
+    assert results.count("AccountLocked") == 1
 
 
 # ── tokens ───────────────────────────────────────────────────────────────────

@@ -179,51 +179,55 @@ def user_count() -> int:
 
 def set_disabled(username: str, disabled: bool) -> bool:
     with _LOCK, _connect() as conn:
+        # Enabling an account also clears any lockout, so an administrator can
+        # restore access without waiting for it to expire.
         cur = conn.execute(
-            "UPDATE users SET disabled=? WHERE username_key=?", (1 if disabled else 0, username.strip().casefold())
+            "UPDATE users SET disabled=?, failed_attempts=CASE WHEN ?=0 THEN 0 ELSE failed_attempts END, "
+            "locked_until=CASE WHEN ?=0 THEN 0 ELSE locked_until END WHERE username_key=?",
+            (1 if disabled else 0, 1 if disabled else 0, 1 if disabled else 0, username.strip().casefold()),
         )
         return cur.rowcount > 0
 
 
 def authenticate(username: str, password: str, now: Optional[float] = None) -> User:
-    """Return the user for valid credentials; raise InvalidCredentials or AccountLocked."""
+    """Return the user for valid credentials; raise InvalidCredentials or AccountLocked.
+
+    scrypt takes ~100 ms, so it runs outside the lock: a flood of login attempts
+    must not stall every other request that needs the same lock.
+    """
     now = int(time.time() if now is None else now)
     key = (username or "").strip().casefold()
     password = password or ""
     if len(password) > _MAX_PASSWORD_CHARS:
         raise InvalidCredentials("Invalid username or password.")
-    # Decide inside the transaction, raise after it: leaving the `with` block by
-    # an exception would roll back the failed-attempt counter and defeat lockout.
-    outcome: Optional[AuthError] = None
-    user: Optional[User] = None
     with _LOCK, _connect() as conn:
         row = conn.execute("SELECT * FROM users WHERE username_key=?", (key,)).fetchone()
-        if row is None or row["disabled"]:
-            verify_password(password, _dummy_hash())
-            outcome = InvalidCredentials("Invalid username or password.")
-        elif row["locked_until"] > now:
-            outcome = AccountLocked(int(row["locked_until"] - now))
-        elif not verify_password(password, row["password_hash"]):
-            attempts = row["failed_attempts"] + 1
-            locked_until = 0
-            if attempts >= config.AUTH_MAX_FAILED_ATTEMPTS:
-                locked_until = now + config.AUTH_LOCKOUT_MINUTES * 60
-                attempts = 0
-            conn.execute(
-                "UPDATE users SET failed_attempts=?, locked_until=? WHERE id=?",
-                (attempts, locked_until, row["id"]),
-            )
-            outcome = (
-                AccountLocked(config.AUTH_LOCKOUT_MINUTES * 60)
-                if locked_until
-                else InvalidCredentials("Invalid username or password.")
-            )
-        else:
+    if row is None or row["disabled"]:
+        verify_password(password, _dummy_hash())
+        raise InvalidCredentials("Invalid username or password.")
+    if row["locked_until"] > now:
+        raise AccountLocked(int(row["locked_until"] - now))
+    if verify_password(password, row["password_hash"]):
+        with _LOCK, _connect() as conn:
             conn.execute("UPDATE users SET failed_attempts=0, locked_until=0 WHERE id=?", (row["id"],))
-            user = User(id=row["id"], username=row["username"])
-    if outcome is not None:
-        raise outcome
-    return user
+        return User(id=row["id"], username=row["username"])
+
+    # Wrong password. Count it atomically (concurrent guesses must all count),
+    # and commit before raising: leaving the `with` block by an exception would
+    # roll the counter back and defeat the lockout.
+    locked = False
+    with _LOCK, _connect() as conn:
+        conn.execute("UPDATE users SET failed_attempts = failed_attempts + 1 WHERE id=?", (row["id"],))
+        attempts = conn.execute("SELECT failed_attempts FROM users WHERE id=?", (row["id"],)).fetchone()[0]
+        if attempts >= config.AUTH_MAX_FAILED_ATTEMPTS:
+            conn.execute(
+                "UPDATE users SET failed_attempts=0, locked_until=? WHERE id=?",
+                (now + config.AUTH_LOCKOUT_MINUTES * 60, row["id"]),
+            )
+            locked = True
+    if locked:
+        raise AccountLocked(config.AUTH_LOCKOUT_MINUTES * 60)
+    raise InvalidCredentials("Invalid username or password.")
 
 
 def change_password(user: User, current_password: str, new_password: str) -> None:
@@ -231,9 +235,17 @@ def change_password(user: User, current_password: str, new_password: str) -> Non
     validate_password(new_password, user.username)
     with _LOCK, _connect() as conn:
         row = conn.execute("SELECT password_hash FROM users WHERE id=?", (user.id,)).fetchone()
-        if row is None or not verify_password(current_password or "", row["password_hash"]):
-            raise InvalidCredentials("Current password is incorrect.")
-        conn.execute("UPDATE users SET password_hash=? WHERE id=?", (hash_password(new_password), user.id))
+    if row is None or not verify_password(current_password or "", row["password_hash"]):
+        raise InvalidCredentials("Current password is incorrect.")
+    new_hash = hash_password(new_password)
+    with _LOCK, _connect() as conn:
+        # Only replace the hash that was verified: a concurrent change wins cleanly.
+        changed = conn.execute(
+            "UPDATE users SET password_hash=? WHERE id=? AND password_hash=?",
+            (new_hash, user.id, row["password_hash"]),
+        ).rowcount
+    if not changed:
+        raise InvalidCredentials("Current password is incorrect.")
 
 
 def ensure_bootstrap_user() -> Optional[User]:
