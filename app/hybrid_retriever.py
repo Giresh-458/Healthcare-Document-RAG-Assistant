@@ -7,6 +7,7 @@ from typing import Dict, List, Optional
 
 from rank_bm25 import BM25Okapi
 
+from app import crypto
 from app.config import TOP_K
 from app.text_processor import clean_text
 from app.vector_store import collection, get_embeddings_model
@@ -194,7 +195,7 @@ class HybridRetriever:
             results.get("ids") or [],
         )
         chunks = [
-            {"id": doc_id, "text": text, "metadata": metadata}
+            {"id": doc_id, "text": crypto.decrypt_text(text, aad=doc_id), "metadata": metadata}
             for doc_id, text, metadata in zip(ids, documents, metadatas)
         ]
 

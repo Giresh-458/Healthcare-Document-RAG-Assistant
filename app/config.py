@@ -3,6 +3,8 @@
 Provider API keys are NOT read here: the app accepts keys per request from the UI
 and never uses server-side keys for answering questions.
 """
+import base64
+import binascii
 import ipaddress
 import logging
 import os
@@ -187,6 +189,42 @@ if AUTH_ENABLED and not OIDC_ENABLED and not LOCAL_LOGIN_ENABLED:
 
 LOG_LEVEL_NAME = os.getenv("LOG_LEVEL", "INFO").strip().upper()
 
+# ── Encryption at rest ─────────────────────────────────────────────────────
+def parse_encryption_keys(raw: str) -> tuple:
+    """Base64 keys separated by commas or new lines; each must be exactly 32 bytes."""
+    keys = []
+    for item in raw.replace("\n", ",").split(","):
+        item = item.strip()
+        if not item:
+            continue
+        try:
+            key = base64.urlsafe_b64decode(item + "=" * (-len(item) % 4))
+        except (ValueError, binascii.Error):
+            raise RuntimeError("DATA_ENCRYPTION_KEYS must contain base64-encoded keys")
+        if len(key) != 32:
+            raise RuntimeError(
+                "Each key in DATA_ENCRYPTION_KEYS must decode to exactly 32 bytes "
+                "(create one with: python -m app.crypto generate-key)"
+            )
+        keys.append(key)
+    return tuple(keys)
+
+
+def _read_key_file(path: str) -> str:
+    try:
+        with open(path, encoding="utf-8") as handle:
+            return handle.read()
+    except OSError as exc:
+        raise RuntimeError(f"DATA_ENCRYPTION_KEYS_FILE could not be read: {exc}")
+
+
+# Encrypts uploaded PDFs and the stored text. The FIRST key encrypts; any others
+# only decrypt older data (key rotation: add the new key first, run
+# `python -m app.rekey`, then remove the old one). A file (for Docker/Kubernetes
+# secrets) is read instead of the variable when DATA_ENCRYPTION_KEYS_FILE is set.
+_keys_file = os.getenv("DATA_ENCRYPTION_KEYS_FILE", "").strip()
+DATA_ENCRYPTION_KEYS = parse_encryption_keys(_read_key_file(_keys_file) if _keys_file else os.getenv("DATA_ENCRYPTION_KEYS", ""))
+
 # ── Privacy mode ───────────────────────────────────────────────────────────
 # "strict" is for deployments that handle real patient data. It fails closed:
 # patient text can only go to a model server you run yourself, nothing is sent
@@ -249,6 +287,8 @@ if STRICT:
         _strict_problems.append("LOCAL_LLM_MODEL must name the model your server runs")
     if RETENTION_DAYS <= 0:
         _strict_problems.append("RETENTION_DAYS must be greater than 0 (decide how long records are kept)")
+    if not DATA_ENCRYPTION_KEYS:
+        _strict_problems.append("DATA_ENCRYPTION_KEYS must hold an encryption key (python -m app.crypto generate-key)")
     if LOG_LEVEL_NAME == "DEBUG":
         _strict_problems.append("LOG_LEVEL must not be DEBUG")
     if _strict_problems:

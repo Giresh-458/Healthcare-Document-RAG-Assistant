@@ -6,11 +6,11 @@ import base64
 import time
 
 # Import our backend logic directly instead of using requests!
-from app import auth, config, oidc
+from app import auth, config, crypto, oidc
 from app.config import METRICS_DIR, RETENTION_DAYS, configure_logging
 from app.pdf_processor import PDF_MAGIC, process_pdf, sanitize_filename
 from app.rate_limit import limiter
-from app.storage import delete_upload, purge_expired, upload_path
+from app.storage import delete_upload, purge_expired, read_upload, seal_file, upload_path
 from app.text_processor import chunk_text
 from app.vector_store import add_documents, file_sha256, find_upload_by_hash, list_documents, list_document_records
 from app.rag import answer_question
@@ -352,6 +352,8 @@ with st.sidebar:
                             chunks, st.session_state.session_id,
                             document_id=document_id, content_sha256=content_sha256,
                         )
+                        # The plain file was only needed for reading; keep it encrypted from now on.
+                        seal_file(file_path, st.session_state.session_id, document_id) if crypto.enabled() else None
                         succeeded.append(safe_name)
                     except Exception as exc:
                         if file_path and os.path.exists(file_path):
@@ -547,8 +549,16 @@ with tab2:
             found_path = demo_path
 
         if found_path:
-            with open(found_path, "rb") as f:
-                base64_pdf = base64.b64encode(f.read()).decode('utf-8')
+            if found_path == stored_path:
+                try:
+                    pdf_bytes = read_upload(found_path, st.session_state.session_id, selected_record["document_id"])
+                except crypto.DecryptionError:
+                    st.error("The stored PDF could not be decrypted (check DATA_ENCRYPTION_KEYS).")
+                    st.stop()
+            else:
+                with open(found_path, "rb") as f:
+                    pdf_bytes = f.read()
+            base64_pdf = base64.b64encode(pdf_bytes).decode('utf-8')
             pdf_display = f'<iframe src="data:application/pdf;base64,{base64_pdf}" width="100%" height="800" type="application/pdf"></iframe>'
             st.markdown(pdf_display, unsafe_allow_html=True)
         else:

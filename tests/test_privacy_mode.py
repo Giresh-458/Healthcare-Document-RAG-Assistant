@@ -1,4 +1,5 @@
 """Strict privacy mode: patient text only goes to a model server you run, and nothing else leaves."""
+import base64
 import os
 import subprocess
 import sys
@@ -15,12 +16,13 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 STRICT_ENV = {
     "PRIVACY_MODE": "strict", "AUTH_ENABLED": "true", "LOCAL_LLM_MODEL": "llama3.1:8b",
     "LOCAL_LLM_BASE_URL": "http://127.0.0.1:11434/v1", "RETENTION_DAYS": "30",
+    "DATA_ENCRYPTION_KEYS": base64.urlsafe_b64encode(b"k" * 32).decode(),
 }
 
 
 def _config_result(**env):
     clean = {k: v for k, v in os.environ.items()
-             if not k.startswith(("PRIVACY_", "LOCAL_LLM", "OIDC_", "AUTH_", "RETENTION", "LOG_LEVEL", "HF_HUB"))}
+             if not k.startswith(("PRIVACY_", "LOCAL_LLM", "OIDC_", "AUTH_", "RETENTION", "LOG_LEVEL", "HF_HUB", "DATA_ENCRYPTION"))}
     clean.update(env)
     clean["DATA_DIR"] = os.environ["DATA_DIR"]
     return subprocess.run([sys.executable, "-c", "import app.config"], capture_output=True, text=True, env=clean, cwd=ROOT)
@@ -35,6 +37,7 @@ def test_a_complete_strict_configuration_loads():
 @pytest.mark.parametrize("remove,message", [
     ("LOCAL_LLM_MODEL", "LOCAL_LLM_MODEL"),
     ("RETENTION_DAYS", "RETENTION_DAYS"),
+    ("DATA_ENCRYPTION_KEYS", "DATA_ENCRYPTION_KEYS"),
 ])
 def test_strict_mode_refuses_to_start_without_its_safeguards(remove, message):
     env = {k: v for k, v in STRICT_ENV.items() if k != remove}

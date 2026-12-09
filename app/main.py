@@ -18,17 +18,17 @@ from contextlib import asynccontextmanager
 from typing import Dict, List, Literal, Optional
 
 from fastapi import Depends, FastAPI, File, Form, Header, HTTPException, Request, UploadFile
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi.responses import JSONResponse, Response
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field, field_validator
 from starlette.concurrency import run_in_threadpool
 
-from app import auth, config, oidc
+from app import auth, config, crypto, oidc
 from app.config import METRICS_DIR, configure_logging
 from app.llm_errors import is_provider_auth_error
 from app.pdf_processor import process_pdf
 from app.rate_limit import limiter
-from app.storage import delete_upload, purge_expired, upload_path
+from app.storage import delete_upload, purge_expired, read_upload, store_upload, upload_path
 from app.text_processor import chunk_text
 from app.vector_store import (
     add_documents,
@@ -496,7 +496,7 @@ def _index_upload(
         patient_label=patient_label, content_sha256=content_sha256,
     )
     try:
-        os.replace(temp_path, final_path)
+        store_upload(temp_path, final_path, session_id, document_id)
     except OSError:
         delete_document_by_id(session_id, document_id)
         raise
@@ -528,7 +528,7 @@ async def upload_document(
     final_path = os.path.join(UPLOAD_DIR, f"{safe_session}_{document_id}_{filename}")
     temp_path = final_path + ".uploading"
     total = 0
-    digest = hashlib.sha256()
+    digest = crypto.content_fingerprint()
     try:
         with open(temp_path, "wb") as buffer:
             while True:
@@ -610,10 +610,14 @@ def get_document_pdf(
     pdf_path = upload_path(UPLOAD_DIR, safe_session, safe_id, filename)
     if not os.path.isfile(pdf_path):
         raise HTTPException(status_code=404, detail="PDF file is unavailable")
-    return FileResponse(
-        pdf_path,
+    try:
+        content = read_upload(pdf_path, safe_session, safe_id)
+    except crypto.DecryptionError:
+        logger.error("Stored PDF could not be decrypted (document_id=%s)", safe_id)
+        raise HTTPException(status_code=500, detail="The stored PDF could not be decrypted")
+    return Response(
+        content,
         media_type="application/pdf",
-        filename=filename,
         headers={"Content-Disposition": f'inline; filename="{filename}"'},
     )
 
@@ -741,6 +745,9 @@ def ask_question_endpoint(req: AskRequest, user: Optional[auth.User] = Depends(c
         )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
+    except crypto.DecryptionError:
+        logger.error("Stored records could not be decrypted while answering a question")
+        raise HTTPException(status_code=500, detail="Stored records could not be decrypted (check DATA_ENCRYPTION_KEYS)")
     except Exception as exc:
         if is_provider_auth_error(exc):
             logger.warning("System 2 provider %s rejected the API key or access", req.provider)

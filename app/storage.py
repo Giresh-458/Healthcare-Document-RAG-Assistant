@@ -4,6 +4,7 @@ import os
 import time
 from typing import Callable, Dict, Iterable, Optional
 
+from app import crypto
 from app.vector_store import (
     backfill_upload_timestamps,
     delete_document_by_id,
@@ -16,6 +17,36 @@ logger = logging.getLogger("healthrag.storage")
 def upload_path(upload_dir: str, session_id: str, document_id: str, filename: str) -> str:
     """Path of a stored upload. All three components must already be sanitized."""
     return os.path.join(upload_dir, f"{session_id}_{document_id}_{os.path.basename(filename)}")
+
+
+def store_upload(temp_path: str, final_path: str, session_id: str, document_id: str) -> None:
+    """Move a fully processed upload to its final place, encrypted when keys are configured."""
+    if not crypto.enabled():
+        os.replace(temp_path, final_path)
+        return
+    with open(temp_path, "rb") as handle:
+        blob = crypto.encrypt_file_bytes(handle.read(), crypto.file_aad(session_id, document_id))
+    staging = final_path + ".sealing"
+    with open(staging, "wb") as handle:
+        handle.write(blob)
+    os.replace(staging, final_path)
+
+
+def seal_file(path: str, session_id: str, document_id: str) -> None:
+    """Encrypt a stored file in place with the current key (also re-encrypts under a new key)."""
+    aad = crypto.file_aad(session_id, document_id)
+    with open(path, "rb") as handle:
+        plain = crypto.decrypt_file_bytes(handle.read(), aad)
+    staging = path + ".sealing"
+    with open(staging, "wb") as handle:
+        handle.write(crypto.encrypt_file_bytes(plain, aad))
+    os.replace(staging, path)
+
+
+def read_upload(path: str, session_id: str, document_id: str) -> bytes:
+    """The plain bytes of a stored upload, decrypted if it is encrypted."""
+    with open(path, "rb") as handle:
+        return crypto.decrypt_file_bytes(handle.read(), crypto.file_aad(session_id, document_id))
 
 
 def _remove_file(path: str) -> bool:
