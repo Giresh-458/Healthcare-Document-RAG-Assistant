@@ -1,0 +1,123 @@
+# Deploying HealthRAG with TLS
+
+`docker-compose.yml` runs two containers:
+
+```
+browser ──HTTPS──▶ Caddy (80/443) ──HTTP──▶ app (Streamlit :8501) ──localhost──▶ API (:8000)
+                      │                          │
+                      │                          └─ /app/data  (uploads, index, accounts)
+                      └─ /data  (TLS keys)
+```
+
+Only Caddy publishes ports. Streamlit is reachable only through it, and the API listens on the app container's loopback address, so nothing can call it directly.
+
+This setup adds transport security and real client addresses. It does **not** make the application HIPAA-compliant: document text still goes to the LLM providers you configure, redaction is best-effort, and the application does not encrypt what it stores (see [Encrypting the data volume](#encrypting-the-data-volume)). Use synthetic data unless you have addressed those points separately.
+
+## Quick start
+
+```bash
+cp .env.example .env
+```
+
+Edit `.env`:
+
+| Setting | Value |
+|---|---|
+| `DOMAIN` | Your DNS name, e.g. `healthrag.example.org`. Leave `localhost` to test locally. |
+| `AUTH_SECRET_KEY` | `openssl rand -hex 32`. Compose refuses to start without it. |
+| `AUTH_BOOTSTRAP_USERNAME` / `AUTH_BOOTSTRAP_PASSWORD` | The first account (12+ character password). Created once, when no user exists. |
+
+```bash
+docker compose up -d --build
+docker compose logs -f app     # wait for "Embedding model ready"
+```
+
+Open `https://<DOMAIN>/` and sign in. Afterwards **remove `AUTH_BOOTSTRAP_PASSWORD` from `.env`** and run `docker compose up -d` again; add more users with
+
+```bash
+docker compose exec app python -m app.auth create-user alice
+docker compose exec app python -m app.auth disable-user alice    # or enable-user (also clears a lockout)
+```
+
+`ALLOW_REGISTRATION=true` in `.env` lets anyone who can reach the site create an account; leave it off unless that is what you want.
+
+## TLS
+
+Caddy handles certificates; `deploy/Caddyfile` is the whole configuration.
+
+- **Public DNS name** (`DOMAIN=healthrag.example.org`): Caddy gets and renews a Let's Encrypt certificate automatically. Ports 80 and 443 (TCP) must be reachable from the internet and the name must resolve to this host. Port 80 only redirects to HTTPS and answers the certificate challenge.
+- **`DOMAIN=localhost`** (default): Caddy issues certificates from its own local CA. Browsers warn until you trust that CA (`docker compose cp caddy:/data/caddy/pki/authorities/local/root.crt .` and install it). Fine for testing.
+- **Your own certificate** (internal CA, purchased certificate): mount the files read-only into the `caddy` service, for example `./certs:/etc/caddy/certs:ro`, and add `tls /etc/caddy/certs/fullchain.pem /etc/caddy/certs/privkey.pem` inside the site block of `deploy/Caddyfile`.
+- **TLS terminated elsewhere** (cloud load balancer): either keep Caddy and let the balancer pass TCP through, or remove Caddy and read the next section carefully.
+
+HSTS is sent with a one-year lifetime. Once a name has been served over HTTPS, browsers will refuse plain HTTP for it for that long, so do not test with a domain you still need over HTTP.
+
+## Real client addresses and rate limiting
+
+The API's login limit (`RATE_LIMIT_LOGIN_PER_IP`) needs the visitor's address. Without help the API sees the Streamlit server (`127.0.0.1`) for everyone, and the limit becomes one shared bucket. The chain is:
+
+1. **Caddy** overwrites `X-Forwarded-For` with the address it actually received the connection from (`header_up X-Forwarded-For {remote_host}`), discarding anything the client sent.
+2. **Streamlit** forwards that single, validated address to the API when `TRUST_FORWARDED_FOR=true` (Compose sets it). It uses only the last entry of the header and ignores anything that is not a valid IP address.
+3. **The API** (uvicorn `--proxy-headers`) honours `X-Forwarded-For` only from the addresses in `FORWARDED_ALLOW_IPS` (default `127.0.0.1`, which is where Streamlit connects from). A request from any other address cannot choose its own client address.
+
+`tests/test_proxy.py` runs the real server and checks all three properties.
+
+Things to get right:
+
+- **Never set `TRUST_FORWARDED_FOR=true` if Streamlit is reachable without the proxy.** Visitors could then send their own header and dodge the limit.
+- **A proxy or load balancer in front of Caddy** (cloud load balancer, CDN): Caddy would see the balancer's address for everyone. Add the balancer's address range to Caddy's global options, e.g. `servers { trusted_proxies static 10.0.0.0/8 }`, and change the `header_up` line to `header_up X-Forwarded-For {client_ip}`, which is the client address Caddy works out through the trusted balancer (check the Caddy documentation for your version, and confirm with a login attempt that the audit log shows your real address). Keep the list of trusted ranges as narrow as you can.
+- **Standalone mode** (`streamlit_standalone.py`) has no API and limits logins per browser session, not per address.
+- Account lockout (`AUTH_MAX_FAILED_ATTEMPTS`, `AUTH_LOCKOUT_MINUTES`) works regardless of addresses and is the main control against password guessing. The per-address limit is a second layer.
+
+## Encrypting the data volume
+
+The application stores everything unencrypted under `/app/data`. Encrypt the disk underneath it.
+
+| Path (in the container) | Contents | Sensitivity |
+|---|---|---|
+| `/app/data/uploads/` | The uploaded PDFs | Health records |
+| `/app/data/chroma/` | Vector index; also holds the extracted **text** of every chunk | Health records |
+| `/app/data/auth.db` | Usernames and scrypt password hashes | Credentials |
+| `/app/data/.auth_secret` | Token signing key (only if `AUTH_SECRET_KEY` is not set) | Secret |
+| `/app/data/metrics/` | Timings and counts, no content | Low |
+| `caddy-data` volume | TLS private keys, ACME account | Secret |
+
+Choose one of these; all of them protect data at rest, i.e. a stolen disk, snapshot or backup:
+
+1. **Cloud block storage with encryption** (simplest on a cloud VM): enable encryption on the volume that holds Docker's data or your bind-mounted data directory (AWS EBS with a KMS key, Azure managed disk encryption, Google Cloud disk with Google-managed or customer-managed keys). Turn on default encryption for new volumes and snapshots.
+2. **Linux full-disk or volume encryption (LUKS)** on your own server. Example for a dedicated data disk (**destroys existing data on `/dev/sdX`**):
+
+   ```bash
+   sudo cryptsetup luksFormat /dev/sdX
+   sudo cryptsetup open /dev/sdX healthrag-data
+   sudo mkfs.ext4 /dev/mapper/healthrag-data
+   sudo mkdir -p /srv/healthrag && sudo mount /dev/mapper/healthrag-data /srv/healthrag
+   sudo mkdir -p /srv/healthrag/data && sudo chown 10001:10001 /srv/healthrag/data
+   ```
+
+   Then set `DATA_VOLUME=/srv/healthrag/data` in `.env` and `docker compose up -d`. Compose bind-mounts that directory instead of the named volume. Migrate existing data first (`docker compose cp app:/app/data/. /srv/healthrag/data/`, then fix ownership).
+3. **Windows (BitLocker) or macOS (FileVault)** hosts, including Docker Desktop: encrypt the system or data drive. Docker Desktop keeps named volumes inside its virtual disk on that drive.
+
+Practical points:
+
+- **Keep the key away from the data.** A LUKS passphrase or key file stored on the same disk is no protection. Use a passphrase typed at boot, a TPM, or a key service (KMS, Vault). Plan for the host rebooting: the volume must be unlocked before Docker starts the app, otherwise the app would write to an empty unencrypted directory. Consider `restart: "no"` on the app until the mount is verified, or gate startup on `mountpoint -q /srv/healthrag`.
+- **Encrypt swap and hibernation files** too (document text passes through memory).
+- **Encrypt backups.** Back up with an encryption step, for example:
+
+  ```bash
+  docker compose exec -T app tar -C /app -cf - data | age -r <public-key> > healthrag-$(date +%F).tar.age
+  ```
+
+  Restore with `age -d -i key.txt backup.tar.age | docker compose exec -T app tar -C /app -xf -` and restart. Test a restore before you rely on the backups. `age` and `gpg` are both suitable; keep the private key off the server.
+- **`.env` holds secrets** (`AUTH_SECRET_KEY`, bootstrap password, mail credentials). `chmod 600 .env`, keep it out of git (it is ignored) and out of backups that are less protected than the data.
+- Disk encryption does not protect against someone who can already run commands on the running host or inside the container, against the providers that receive your questions and document excerpts, or against application logs shipped elsewhere. The audit and access logs never contain document text, questions or passwords, but they do contain user IDs and client addresses.
+- If you need per-record or per-user encryption inside the application, that is a code change (an encrypted object store for PDFs and an encrypted index) and is not provided here.
+
+## Operating notes
+
+- **Single instance.** Rate limits, the BM25 cache and the embedded Chroma index are per process; run exactly one `app` container per data volume.
+- **Updates:** `git pull && docker compose up -d --build`. Back up first.
+- **Health:** `docker compose ps` shows the app's health (API and Streamlit). Caddy has no health check; `curl -I https://<DOMAIN>/` should return `200` with `strict-transport-security`.
+- **Logs:** `docker compose logs app`. Audit lines come from the `healthrag.audit` logger (sign-ins, lockouts, uploads, questions, deletions) and carry user IDs and document IDs only. Ship them to a log service you control and set a retention period.
+- **Firewall:** allow inbound 80/443 only. Do not publish 8000 or 8501.
+- **Certificates and keys** live in the `caddy-data` volume. Losing it only means re-issuing certificates, but treat its contents as secret.

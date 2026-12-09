@@ -10,6 +10,7 @@ from dotenv import load_dotenv
 from app.faq_content import show_faq_dialog
 from app.bug_report import show_bug_report_dialog
 from app.system1 import SYSTEM1_PROVIDERS
+from app.proxy import forwarded_client_ip
 from app.ui_auth import render_sign_in
 
 load_dotenv()
@@ -18,8 +19,32 @@ API_URL = os.getenv("API_URL", "http://127.0.0.1:8000")
 APP_API_TOKEN = os.getenv("APP_API_TOKEN", "").strip()
 
 
+# True only behind a reverse proxy that sets X-Forwarded-For itself (the Docker
+# Compose setup). Otherwise any visitor could send their own value and use it
+# to dodge the API's per-client login limit.
+TRUST_FORWARDED_FOR = os.getenv("TRUST_FORWARDED_FOR", "false").strip().lower() in {"1", "true", "yes", "on"}
+
+
+def _client_headers():
+    """Pass the visitor's address on to the API, so its rate limits see real clients."""
+    if not TRUST_FORWARDED_FOR:
+        return {}
+    try:
+        ip = forwarded_client_ip(st.context.headers.get("X-Forwarded-For"))
+    except Exception:
+        return {}
+    return {"X-Forwarded-For": ip} if ip else {}
+
+
+def _gate_headers():
+    headers = {"X-App-Token": APP_API_TOKEN} if APP_API_TOKEN else {}
+    headers.update(_client_headers())
+    return headers
+
+
 def _api_headers():
     headers = {"X-App-Token": APP_API_TOKEN} if APP_API_TOKEN else {}
+    headers.update(_client_headers())
     token = st.session_state.get("auth_token")
     if token:
         headers["Authorization"] = f"Bearer {token}"
@@ -66,7 +91,7 @@ def _sign_in(username, password):
     try:
         res = requests.post(
             f"{API_URL}/auth/login", json={"username": username, "password": password},
-            headers={"X-App-Token": APP_API_TOKEN} if APP_API_TOKEN else {}, timeout=20,
+            headers=_gate_headers(), timeout=20,
         )
     except requests.RequestException:
         return "Could not reach the backend. Please try again."
@@ -88,7 +113,7 @@ def _create_account(username, password):
     try:
         res = requests.post(
             f"{API_URL}/auth/register", json={"username": username, "password": password},
-            headers={"X-App-Token": APP_API_TOKEN} if APP_API_TOKEN else {}, timeout=20,
+            headers=_gate_headers(), timeout=20,
         )
     except requests.RequestException:
         return "Could not reach the backend. Please try again."

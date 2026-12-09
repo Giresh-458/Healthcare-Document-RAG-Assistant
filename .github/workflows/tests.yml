@@ -58,6 +58,77 @@ jobs:
             --ignore-vuln CVE-2026-45830 \
             --ignore-vuln CVE-2026-45831
 
+  compose:
+    # Builds the Docker Compose stack and checks what it promises: TLS on 443 with
+    # security headers, HTTP redirected to HTTPS, and no direct access to the app.
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4
+      - name: Write .env
+        run: |
+          {
+            echo "DOMAIN=localhost"
+            echo "AUTH_SECRET_KEY=$(openssl rand -hex 32)"
+            echo "AUTH_BOOTSTRAP_USERNAME=ci-admin"
+            echo "AUTH_BOOTSTRAP_PASSWORD=ci-long-passphrase-123"
+          } > .env
+      - name: Validate compose file
+        run: docker compose config -q
+      - name: Start the stack
+        run: docker compose up -d --build
+      - name: Wait for the app and the proxy
+        run: |
+          for i in $(seq 1 60); do
+            status=$(docker inspect --format '{{.State.Health.Status}}' "$(docker compose ps -q app)")
+            echo "app health: $status"
+            if [ "$status" = "healthy" ]; then break; fi
+            if [ "$status" = "unhealthy" ]; then docker compose logs; exit 1; fi
+            sleep 5
+          done
+          [ "$status" = "healthy" ] || { docker compose logs; exit 1; }
+          for i in $(seq 1 30); do
+            curl -ksf https://localhost/_stcore/health >/dev/null && break
+            sleep 2
+          done
+      - name: Check TLS, headers and exposure
+        run: |
+          set -x
+          test "$(curl -ks https://localhost/_stcore/health)" = "ok"
+          # Plain HTTP is redirected to HTTPS.
+          code=$(curl -s -o /dev/null -w '%{http_code}' http://localhost/)
+          case "$code" in 301|302|307|308) ;; *) echo "HTTP gave $code"; exit 1;; esac
+          headers=$(curl -ksI https://localhost/)
+          echo "$headers" | grep -i '^strict-transport-security:'
+          echo "$headers" | grep -i '^x-content-type-options: nosniff'
+          # Neither the app nor its API is published on the host.
+          for port in 8501 8000; do
+            if curl -s --max-time 3 -o /dev/null "http://localhost:$port/"; then
+              echo "port $port is reachable from the host"; exit 1
+            fi
+          done
+      - name: Check the API refuses unauthenticated access and the first user exists
+        run: |
+          app=$(docker compose ps -q app)
+          docker exec "$app" python -c "
+          import json, urllib.request, urllib.error
+          base = 'http://127.0.0.1:8000'
+          try:
+              urllib.request.urlopen(base + '/documents?session_id=x')
+              raise SystemExit('documents answered without a token')
+          except urllib.error.HTTPError as e:
+              assert e.code == 401, e.code
+          req = urllib.request.Request(base + '/auth/login', json.dumps({'username': 'ci-admin', 'password': 'ci-long-passphrase-123'}).encode(), {'Content-Type': 'application/json'})
+          assert json.load(urllib.request.urlopen(req))['token_type'] == 'bearer'
+          print('auth ok')
+          "
+      - name: Logs on failure
+        if: failure()
+        run: docker compose logs --no-color | tail -200
+      - name: Stop
+        if: always()
+        run: docker compose down -v
+
   docker:
     runs-on: ubuntu-latest
     timeout-minutes: 30

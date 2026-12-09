@@ -20,3 +20,6 @@ data/metrics/*
 
 # Not needed at runtime
 tests/
+docs/
+deploy/
+docker-compose.yml

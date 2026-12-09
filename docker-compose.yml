@@ -1,0 +1,58 @@
+# HealthRAG behind a TLS reverse proxy (Caddy).
+#
+#   cp .env.example .env     # then set DOMAIN, AUTH_SECRET_KEY and the bootstrap user
+#   docker compose up -d --build
+#
+# Only Caddy publishes ports (80/443). The app is reachable only through it, and
+# its API listens on the container's loopback. See docs/DEPLOYMENT.md.
+
+services:
+  app:
+    build: .
+    restart: unless-stopped
+    # Everything in .env (limits, models, bug-report mail, ...) reaches the app.
+    env_file: .env
+    environment:
+      # Deployment-fixed values: do not change these without reading docs/DEPLOYMENT.md.
+      AUTH_ENABLED: "true"
+      AUTH_SECRET_KEY: ${AUTH_SECRET_KEY:?Set AUTH_SECRET_KEY in .env (openssl rand -hex 32)}
+      BACKEND_HOST: 127.0.0.1
+      # Caddy sets X-Forwarded-For; the UI forwards it to the API, which trusts
+      # it only from the container's own loopback address.
+      TRUST_FORWARDED_FOR: "true"
+      FORWARDED_ALLOW_IPS: 127.0.0.1
+    volumes:
+      # A named volume by default. Set DATA_VOLUME=/path/on/encrypted/disk to use
+      # an encrypted host directory instead (owned by uid 10001).
+      - ${DATA_VOLUME:-app-data}:/app/data
+    expose:
+      - "8501"
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+
+  caddy:
+    image: caddy:2.10-alpine
+    restart: unless-stopped
+    depends_on:
+      app:
+        condition: service_healthy
+    environment:
+      DOMAIN: ${DOMAIN:-localhost}
+    ports:
+      - "80:80"
+      - "443:443"
+      - "443:443/udp"
+    volumes:
+      - ./deploy/Caddyfile:/etc/caddy/Caddyfile:ro
+      # Holds the TLS private keys and ACME account: back it up like a secret.
+      - caddy-data:/data
+      - caddy-config:/config
+    security_opt:
+      - no-new-privileges:true
+
+volumes:
+  app-data:
+  caddy-data:
+  caddy-config:

@@ -45,12 +45,20 @@ def main():
     backend_host = os.environ.get("BACKEND_HOST", "127.0.0.1")
     backend_port = os.environ.get("BACKEND_PORT", "8000")
     streamlit_port = os.environ.get("PORT", "8501")
+    forwarded_allow_ips = os.environ.get("FORWARDED_ALLOW_IPS", "127.0.0.1")
+    # Streamlit defaults to accepting 200 MB uploads; match the API's limit instead.
+    max_upload_mb = max(1, -(-int(os.environ.get("MAX_UPLOAD_BYTES", str(5 * 1024 * 1024))) // (1024 * 1024)))
     os.environ.setdefault("API_URL", f"http://127.0.0.1:{backend_port}")
 
     print("[INFO] Starting Healthcare Document RAG Assistant...", flush=True)
     print(f"[INFO] Starting FastAPI backend on http://{backend_host}:{backend_port}...", flush=True)
     backend = subprocess.Popen(
-        [sys.executable, "-m", "uvicorn", "app.main:app", "--host", backend_host, "--port", backend_port],
+        [
+            sys.executable, "-m", "uvicorn", "app.main:app", "--host", backend_host, "--port", backend_port,
+            # Honour X-Forwarded-For only from these addresses (the Streamlit
+            # server on this host), so clients cannot choose their own address.
+            "--proxy-headers", "--forwarded-allow-ips", forwarded_allow_ips,
+        ],
         stdout=sys.stdout,
         stderr=sys.stderr,
     )
@@ -69,6 +77,7 @@ def main():
                 "--server.port", streamlit_port,
                 "--server.address", "0.0.0.0",
                 "--server.headless", "true",
+                "--server.maxUploadSize", str(max_upload_mb),
                 "--browser.gatherUsageStats", "false",
                 # Headless Streamlit otherwise looks up the host's public IP for
                 # its welcome banner; skipping the banner skips that lookup.

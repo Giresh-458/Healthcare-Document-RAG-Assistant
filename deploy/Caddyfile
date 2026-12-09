@@ -1,0 +1,40 @@
+# TLS reverse proxy for HealthRAG.
+#
+# DOMAIN=healthrag.example.org  -> Caddy obtains and renews a Let's Encrypt
+#                                  certificate (ports 80 and 443 must be reachable
+#                                  and the DNS name must point at this host).
+# DOMAIN=localhost (default)    -> Caddy issues a certificate from its own local CA,
+#                                  fine for testing; browsers will warn until the CA
+#                                  is trusted.
+#
+# To use your own certificate instead, add a line inside the site block:
+#   tls /etc/caddy/certs/fullchain.pem /etc/caddy/certs/privkey.pem
+# and mount the files read-only. See docs/DEPLOYMENT.md.
+
+{$DOMAIN:localhost} {
+	encode zstd gzip
+
+	# Uploads are limited to MAX_UPLOAD_BYTES (5 MB by default) by the app; this is
+	# a coarser outer limit so oversized bodies never reach it.
+	request_body {
+		max_size 10MB
+	}
+
+	header {
+		Strict-Transport-Security "max-age=31536000"
+		X-Content-Type-Options "nosniff"
+		Referrer-Policy "no-referrer"
+		# SAMEORIGIN, not DENY: Streamlit renders parts of its own page in same-origin frames.
+		X-Frame-Options "SAMEORIGIN"
+		Permissions-Policy "camera=(), microphone=(), geolocation=(), payment=()"
+		-Server
+	}
+
+	reverse_proxy app:8501 {
+		# Always overwrite X-Forwarded-For with the address Caddy actually saw, so a
+		# visitor cannot supply their own. If another proxy or load balancer sits in
+		# front of Caddy, trust it with `trusted_proxies` in the global options and
+		# see docs/DEPLOYMENT.md first.
+		header_up X-Forwarded-For {remote_host}
+	}
+}

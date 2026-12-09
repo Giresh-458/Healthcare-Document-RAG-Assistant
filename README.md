@@ -296,6 +296,9 @@ The image runs as a non-root user, installs CPU-only PyTorch, bakes in the `all-
 
 The API binds to `127.0.0.1` inside the container (`BACKEND_HOST`), so only the Streamlit port is reachable. Set `BACKEND_HOST=0.0.0.0` and publish `BACKEND_PORT` only if another client must call the API directly, and then set `APP_API_TOKEN` and put HTTPS in front of it.
 
+### Docker Compose with TLS (recommended)
+`docker-compose.yml` adds a Caddy reverse proxy with automatic HTTPS in front of the app, keeps the app and API off the host's ports, and passes real client addresses through for rate limiting: `cp .env.example .env`, set `DOMAIN`, `AUTH_SECRET_KEY` and the bootstrap user, then `docker compose up -d --build`. [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md) covers certificates, trusted proxies, encrypting the data volume, encrypted backups and day-to-day operation. CI builds the stack and checks TLS, the HTTP redirect, security headers and that the app is not reachable directly.
+
 ### Checklist before exposing a deployment to other people
 - Keep `AUTH_ENABLED=true`, set `AUTH_SECRET_KEY`, and create the first user (`AUTH_BOOTSTRAP_*` or `python -m app.auth create-user`). Remove `AUTH_BOOTSTRAP_PASSWORD` from the environment afterwards. `APP_API_TOKEN` is an optional extra gate for the API.
 - Terminate TLS in front of Streamlit (reverse proxy or platform TLS). API keys typed in the sidebar travel in request bodies.
