@@ -157,7 +157,6 @@ if config.AUTH_ENABLED:
 # ──────────────────────── CUSTOM CSS ────────────────────────
 st.markdown("""
 <style>
-    @import url('https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap');
     html, body, [class*="css"] { font-family: 'Inter', sans-serif; }
     #MainMenu, footer { visibility: hidden; }
     header[data-testid="stHeader"] { visibility: visible !important; background: transparent !important; }
@@ -215,40 +214,54 @@ with st.sidebar:
         if st.button("❓ FAQ / Help", use_container_width=True, help="Open FAQ, API key setup instructions, free tier comparison, and troubleshooting"):
             show_faq_dialog()
     with col_bug:
-        if st.button("🐞 Report Bug", use_container_width=True, help="Report a bug, error, or feedback directly to the maintainer"):
+        # Bug reports are emailed to a third party, and a user could paste patient text into one.
+        if not config.STRICT and st.button("🐞 Report Bug", use_container_width=True, help="Report a bug, error, or feedback directly to the maintainer"):
             show_bug_report_dialog()
 
     st.markdown("### System 2: Answer LLM")
-    provider = st.selectbox("Provider", ["groq", "openai", "gemini"], index=0)
-    api_key = st.text_input("LLM API Key", type="password", placeholder="Paste API key here...")
+    provider = st.selectbox("Provider", ["local"] if config.STRICT else ["groq", "openai", "gemini", "local"], index=0)
+    if provider == "local":
+        api_key = ""
+        st.caption(
+            f"Runs on this deployment's own model server ({config.LOCAL_LLM_MODEL or 'model not set'}). "
+            "Questions and document text are not sent to any outside service."
+        )
+    else:
+        api_key = st.text_input("LLM API Key", type="password", placeholder="Paste API key here...")
 
-    st.markdown("---")
-    st.markdown("### System 1: Evidence Gate")
-    system1_enabled = st.checkbox("Enable System 1 Gate", value=True)
-    s1_options = {
-        "Codiv / OpenJev (openjev-latest) [Recommended]": "codiv",
-        "JevModel (typesafe/jev-1.13)": "jevmodel",
-        "Laya Studio (automatic routing)": "laya",
-    }
-    s1_label = st.selectbox("System 1 Provider", list(s1_options.keys()), index=0)
-    system1_provider = s1_options[s1_label]
-    system1_api_key = st.text_input("System 1 API Key", type="password", placeholder="Paste provider API key here...")
+    if config.STRICT:
+        # The gate sends evidence to an external service, which strict mode does not allow.
+        system1_enabled, system1_provider, system1_api_key = False, "codiv", ""
+        st.markdown("---")
+        st.caption("System 1 gate: disabled in strict privacy mode (it would send evidence to an external service).")
+    else:
+        st.markdown("---")
+        st.markdown("### System 1: Evidence Gate")
+        system1_enabled = st.checkbox("Enable System 1 Gate", value=True)
+        s1_options = {
+            "Codiv / OpenJev (openjev-latest) [Recommended]": "codiv",
+            "JevModel (typesafe/jev-1.13)": "jevmodel",
+            "Laya Studio (automatic routing)": "laya",
+        }
+        s1_label = st.selectbox("System 1 Provider", list(s1_options.keys()), index=0)
+        system1_provider = s1_options[s1_label]
+        system1_api_key = st.text_input("System 1 API Key", type="password", placeholder="Paste provider API key here...")
 
-    if st.button("Test System 1 Connection", use_container_width=True):
-        if not system1_api_key.strip():
-            st.error("Please enter a System 1 API key above.")
-        elif limit_msg := _rate_limit_message(
-            "system1 test", config.RATE_LIMIT_SYSTEM1_TEST_PER_SESSION, config.RATE_LIMIT_SYSTEM1_TEST_GLOBAL
-        ):
-            st.error(limit_msg)
-        else:
-            with st.spinner("Testing connection..."):
-                try:
-                    adapter = get_system1_adapter(system1_provider, api_key=system1_api_key.strip())
-                    probe = adapter.test_connection()
-                    st.success(f"Verified: {probe['model']} ({probe['latency_ms']}ms, {probe['sample_decision_probability']*100:.1f}%)")
-                except Exception as ex:
-                    st.error(f"Connection failed: {ex}")
+        if st.button("Test System 1 Connection", use_container_width=True):
+            if not system1_api_key.strip():
+                st.error("Please enter a System 1 API key above.")
+            elif limit_msg := _rate_limit_message(
+                "system1 test", config.RATE_LIMIT_SYSTEM1_TEST_PER_SESSION, config.RATE_LIMIT_SYSTEM1_TEST_GLOBAL
+            ):
+                st.error(limit_msg)
+            else:
+                with st.spinner("Testing connection..."):
+                    try:
+                        adapter = get_system1_adapter(system1_provider, api_key=system1_api_key.strip())
+                        probe = adapter.test_connection()
+                        st.success(f"Verified: {probe['model']} ({probe['latency_ms']}ms, {probe['sample_decision_probability']*100:.1f}%)")
+                    except Exception as ex:
+                        st.error(f"Connection failed: {ex}")
 
     st.markdown("---")
     st.markdown("### Document Management")
@@ -453,7 +466,7 @@ with tab1:
                     st.error("⚠️ Please upload a document or load the demo report first.")
                 elif not docs_to_send:
                     st.warning("⚠️ No documents are selected. Please select at least one PDF in Chat Context before asking a question.")
-                elif not api_key:
+                elif provider != "local" and not api_key:
                     st.error("⚠️ Please provide an API key in the sidebar configuration to proceed.")
                 elif limit_msg := _rate_limit_message(
                     "ask", config.RATE_LIMIT_ASK_PER_SESSION, config.RATE_LIMIT_ASK_GLOBAL

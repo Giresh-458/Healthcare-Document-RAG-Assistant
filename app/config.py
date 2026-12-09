@@ -3,6 +3,7 @@
 Provider API keys are NOT read here: the app accepts keys per request from the UI
 and never uses server-side keys for answering questions.
 """
+import ipaddress
 import logging
 import os
 from urllib.parse import urlparse
@@ -183,6 +184,76 @@ if OIDC_ENABLED:
 if AUTH_ENABLED and not OIDC_ENABLED and not LOCAL_LOGIN_ENABLED:
     # Would leave nobody able to sign in.
     raise RuntimeError("LOCAL_LOGIN_ENABLED=false requires OIDC_ENABLED=true")
+
+LOG_LEVEL_NAME = os.getenv("LOG_LEVEL", "INFO").strip().upper()
+
+# ── Privacy mode ───────────────────────────────────────────────────────────
+# "strict" is for deployments that handle real patient data. It fails closed:
+# patient text can only go to a model server you run yourself, nothing is sent
+# to third-party services, and the app refuses to start unless the safeguards
+# listed in docs/PRIVACY_AND_COMPLIANCE.md are configured.
+PRIVACY_MODE = os.getenv("PRIVACY_MODE", "standard").strip().lower()
+if PRIVACY_MODE not in {"standard", "strict"}:
+    raise RuntimeError("PRIVACY_MODE must be 'standard' or 'strict'")
+STRICT = PRIVACY_MODE == "strict"
+
+# A model server you operate that speaks the OpenAI chat API (Ollama, vLLM,
+# llama.cpp server, LM Studio, ...). Ollama's default address is used as the default.
+LOCAL_LLM_BASE_URL = os.getenv("LOCAL_LLM_BASE_URL", "http://127.0.0.1:11434/v1").strip().rstrip("/")
+LOCAL_LLM_MODEL = os.getenv("LOCAL_LLM_MODEL", "").strip()
+LOCAL_LLM_API_KEY = os.getenv("LOCAL_LLM_API_KEY", "").strip()
+LOCAL_LLM_TIMEOUT_SECONDS = _int_env("LOCAL_LLM_TIMEOUT_SECONDS", 180)
+# Allow a model server on a public host name. Off by default so "local" cannot
+# be pointed at a hosted service by mistake.
+LOCAL_LLM_ALLOW_REMOTE = _bool_env("LOCAL_LLM_ALLOW_REMOTE", False)
+
+# No telemetry from the libraries we use, in any mode.
+os.environ.setdefault("HF_HUB_DISABLE_TELEMETRY", "1")
+os.environ.setdefault("ANONYMIZED_TELEMETRY", "False")
+if STRICT:
+    # The embedding model must already be on disk (the Docker image bakes it in).
+    os.environ.setdefault("HF_HUB_OFFLINE", "1")
+
+
+def is_internal_host(hostname) -> bool:
+    """Loopback, private-network addresses, and single-label or .internal/.local/.lan names."""
+    if not hostname:
+        return False
+    host = hostname.strip("[]").lower()
+    if host == "localhost":
+        return True
+    try:
+        address = ipaddress.ip_address(host)
+    except ValueError:
+        return "." not in host or host.endswith((".internal", ".local", ".lan", ".svc", ".cluster.local"))
+    return address.is_private or address.is_loopback or address.is_link_local
+
+
+def validate_local_llm_url(url: str) -> None:
+    parsed = urlparse(url)
+    if parsed.scheme not in {"http", "https"} or not parsed.hostname:
+        raise RuntimeError("LOCAL_LLM_BASE_URL must be an http(s) URL, e.g. http://127.0.0.1:11434/v1")
+    if not LOCAL_LLM_ALLOW_REMOTE and not is_internal_host(parsed.hostname):
+        raise RuntimeError(
+            f"LOCAL_LLM_BASE_URL points at {parsed.hostname}, which is not a loopback, private-network or "
+            "single-label host name. Use a model server on your own network, or set LOCAL_LLM_ALLOW_REMOTE=true "
+            "if you are sure that host is under your control."
+        )
+
+
+if STRICT:
+    _strict_problems = []
+    if not AUTH_ENABLED:
+        _strict_problems.append("AUTH_ENABLED must be true")
+    if not LOCAL_LLM_MODEL:
+        _strict_problems.append("LOCAL_LLM_MODEL must name the model your server runs")
+    if RETENTION_DAYS <= 0:
+        _strict_problems.append("RETENTION_DAYS must be greater than 0 (decide how long records are kept)")
+    if LOG_LEVEL_NAME == "DEBUG":
+        _strict_problems.append("LOG_LEVEL must not be DEBUG")
+    if _strict_problems:
+        raise RuntimeError("PRIVACY_MODE=strict is not satisfied: " + "; ".join(_strict_problems))
+    validate_local_llm_url(LOCAL_LLM_BASE_URL)
 
 # Logging
 LOG_LEVEL = os.getenv("LOG_LEVEL", "INFO").strip().upper()

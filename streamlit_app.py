@@ -175,6 +175,7 @@ def _exchange_sso():
 _auth_config = _fetch_auth_config() or {}
 AUTH_ENABLED = bool(_auth_config.get("auth_enabled"))
 _OIDC_ON = AUTH_ENABLED and bool(_auth_config.get("oidc_enabled"))
+_STRICT = _auth_config.get("privacy_mode") == "strict"
 if AUTH_ENABLED:
     if st.session_state.get("auth_token") and time.time() >= st.session_state.get("auth_expires_at", 0):
         st.session_state.pop("auth_token", None)
@@ -214,7 +215,6 @@ if AUTH_ENABLED:
 st.markdown("""
 <style>
     /* Global font */
-    @import url('https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap');
     html, body, [class*="css"] { font-family: 'Inter', sans-serif; }
 
     /* Hide Streamlit branding */
@@ -391,77 +391,91 @@ with st.sidebar:
         if st.button("❓ FAQ / Help", use_container_width=True, help="Open FAQ, API key setup instructions, free tier comparison, and troubleshooting"):
             show_faq_dialog()
     with col_bug:
-        if st.button("🐞 Report Bug", use_container_width=True, help="Report a bug, error, or feedback directly to the maintainer"):
+        # Bug reports are emailed to a third party, and a user could paste patient text into one.
+        if not _STRICT and st.button("🐞 Report Bug", use_container_width=True, help="Report a bug, error, or feedback directly to the maintainer"):
             show_bug_report_dialog()
 
     st.markdown("### System 2: Answer LLM")
     st.caption("Generates grounded medical answers and citations.")
-    provider = st.selectbox("LLM Provider", ["groq", "openai", "gemini"], index=0)
-    api_key = st.text_input("LLM API Key", type="password", placeholder="Paste Groq/OpenAI/Gemini key...")
+    provider = st.selectbox("LLM Provider", ["local"] if _STRICT else ["groq", "openai", "gemini", "local"], index=0)
+    if provider == "local":
+        api_key = ""
+        st.caption(
+            f"Runs on this deployment's own model server ({_auth_config.get('local_llm_model') or 'model not set'}). "
+            "Questions and document text are not sent to any outside service."
+        )
+    else:
+        api_key = st.text_input("LLM API Key", type="password", placeholder="Paste Groq/OpenAI/Gemini key...")
 
-    st.markdown("---")
-    st.markdown("### System 1: Evidence Decision Gate")
-    st.caption("Fast non-autoregressive decision model evaluating evidence sufficiency before LLM generation.")
+    if _STRICT:
+        # The gate sends evidence to an external service, which strict mode does not allow.
+        system1_enabled, system1_provider, system1_api_key = False, "codiv", ""
+        st.markdown("---")
+        st.caption("System 1 gate: disabled in strict privacy mode (it would send evidence to an external service).")
+    else:
+        st.markdown("---")
+        st.markdown("### System 1: Evidence Decision Gate")
+        st.caption("Fast non-autoregressive decision model evaluating evidence sufficiency before LLM generation.")
     
-    system1_enabled = st.checkbox("Enable System 1 Gate", value=True, help="When checked, System 1 validates evidence sufficiency and triggers bounded retrieval or safe abstention.")
+        system1_enabled = st.checkbox("Enable System 1 Gate", value=True, help="When checked, System 1 validates evidence sufficiency and triggers bounded retrieval or safe abstention.")
 
-    s1_provider_options = {
-        "Codiv / OpenJev (openjev-latest) [Recommended]": "codiv",
-        "JevModel (typesafe/jev-1.13)": "jevmodel",
-        "Laya Studio (automatic routing)": "laya",
-    }
-    s1_label = st.selectbox("System 1 Provider", list(s1_provider_options.keys()), index=0)
-    system1_provider = s1_provider_options[s1_label]
+        s1_provider_options = {
+            "Codiv / OpenJev (openjev-latest) [Recommended]": "codiv",
+            "JevModel (typesafe/jev-1.13)": "jevmodel",
+            "Laya Studio (automatic routing)": "laya",
+        }
+        s1_label = st.selectbox("System 1 Provider", list(s1_provider_options.keys()), index=0)
+        system1_provider = s1_provider_options[s1_label]
 
-    _s1_meta = SYSTEM1_PROVIDERS[system1_provider]
-    _s1_model_label = (
-        "automatic routing (no `model` sent)" if system1_provider == "laya" else f"`{_s1_meta['model']}`"
-    )
-    st.info(
-        f"**Provider:** {_s1_meta['name']}\n\n"
-        f"**Model:** {_s1_model_label}\n\n"
-        f"**Free Allowance:** {_s1_meta['free_tier_terms']}\n\n"
-        f"*{_s1_meta['description']}*"
-    )
+        _s1_meta = SYSTEM1_PROVIDERS[system1_provider]
+        _s1_model_label = (
+            "automatic routing (no `model` sent)" if system1_provider == "laya" else f"`{_s1_meta['model']}`"
+        )
+        st.info(
+            f"**Provider:** {_s1_meta['name']}\n\n"
+            f"**Model:** {_s1_model_label}\n\n"
+            f"**Free Allowance:** {_s1_meta['free_tier_terms']}\n\n"
+            f"*{_s1_meta['description']}*"
+        )
 
-    system1_api_key = st.text_input("System 1 API Key", type="password", placeholder="Paste System 1 key...")
+        system1_api_key = st.text_input("System 1 API Key", type="password", placeholder="Paste System 1 key...")
 
-    if st.button("Test System 1 Connection", use_container_width=True):
-        if not system1_api_key.strip():
-            st.error("Please enter a System 1 API key above to test connection.")
-        else:
-            with st.spinner("Sending probe request..."):
-                try:
-                    probe_payload = {
-                        "provider": system1_provider,
-                        "api_key": system1_api_key.strip(),
-                        "session_id": st.session_state.session_id,
-                    }
-                    probe_res = _http.post(
-                        f"{API_URL}/system1/test",
-                        json=probe_payload,
-                        headers=_api_headers(),
-                        timeout=15,
-                    )
-                    if probe_res.status_code == 200:
-                        pdata = probe_res.json()
-                        st.success(
-                            f"Connection Verified!\n\n"
-                            f"- **Model:** `{pdata['model']}`\n"
-                            f"- **Latency:** {pdata['latency_ms']} ms\n"
-                            f"- **Test Decision:** {pdata['sample_decision_probability']*100:.1f}% sufficiency\n\n"
-                            f"**Allowance:** {pdata.get('free_tier_terms', 'Standard free terms apply.')}"
+        if st.button("Test System 1 Connection", use_container_width=True):
+            if not system1_api_key.strip():
+                st.error("Please enter a System 1 API key above to test connection.")
+            else:
+                with st.spinner("Sending probe request..."):
+                    try:
+                        probe_payload = {
+                            "provider": system1_provider,
+                            "api_key": system1_api_key.strip(),
+                            "session_id": st.session_state.session_id,
+                        }
+                        probe_res = _http.post(
+                            f"{API_URL}/system1/test",
+                            json=probe_payload,
+                            headers=_api_headers(),
+                            timeout=15,
                         )
-                    else:
-                        try:
-                            err_msg = probe_res.json().get("detail", probe_res.text)
-                        except Exception:
-                            err_msg = probe_res.text
-                        st.error(f"Test Failed (HTTP {probe_res.status_code}):\n{err_msg}")
-                except Exception as ex:
-                    st.error(f"Could not reach backend: {ex}")
+                        if probe_res.status_code == 200:
+                            pdata = probe_res.json()
+                            st.success(
+                                f"Connection Verified!\n\n"
+                                f"- **Model:** `{pdata['model']}`\n"
+                                f"- **Latency:** {pdata['latency_ms']} ms\n"
+                                f"- **Test Decision:** {pdata['sample_decision_probability']*100:.1f}% sufficiency\n\n"
+                                f"**Allowance:** {pdata.get('free_tier_terms', 'Standard free terms apply.')}"
+                            )
+                        else:
+                            try:
+                                err_msg = probe_res.json().get("detail", probe_res.text)
+                            except Exception:
+                                err_msg = probe_res.text
+                            st.error(f"Test Failed (HTTP {probe_res.status_code}):\n{err_msg}")
+                    except Exception as ex:
+                        st.error(f"Could not reach backend: {ex}")
 
-    st.caption("🔒 **Security & Privacy:** Keys are request-scoped and never stored to disk or emitted in logs. Queries and retrieved passages are transmitted to the chosen provider. External free tiers are not HIPAA-compliant; do not upload real personal health information.")
+        st.caption("🔒 **Security & Privacy:** Keys are request-scoped and never stored to disk or emitted in logs. Queries and retrieved passages are transmitted to the chosen provider. External free tiers are not HIPAA-compliant; do not upload real personal health information.")
 
     st.markdown("---")
     st.markdown("### Document Management")
@@ -745,7 +759,7 @@ with tab1:
                     st.error("⚠️ Please upload a document or load the demo report first.")
                 elif not docs_to_send:
                     st.warning("⚠️ No documents are selected. Please select at least one PDF in Chat Context before asking a question.")
-                elif not api_key:
+                elif provider != "local" and not api_key:
                     st.error("⚠️ Please provide a System 2 LLM API key in the sidebar configuration to proceed.")
                 elif system1_enabled and not system1_api_key.strip():
                     st.warning("⚠️ System 1 Gate is enabled but no System 1 API key was provided. Enter a System 1 key in the sidebar, or uncheck the gate to run baseline System 2.")

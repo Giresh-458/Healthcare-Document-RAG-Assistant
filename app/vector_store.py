@@ -11,11 +11,12 @@ os.environ.setdefault("USE_TF", "0")
 os.environ.setdefault("TF_ENABLE_ONEDNN_OPTS", "0")
 
 import chromadb
+from chromadb.config import Settings
 
 from app.config import CHROMA_DIR
 
 os.makedirs(CHROMA_DIR, exist_ok=True)
-chroma_client = chromadb.PersistentClient(path=CHROMA_DIR)
+chroma_client = chromadb.PersistentClient(path=CHROMA_DIR, settings=Settings(anonymized_telemetry=False))
 collection = chroma_client.get_or_create_collection(name="healthcare_documents")
 _embeddings_instance = None
 _embeddings_lock = threading.Lock()

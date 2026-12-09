@@ -268,6 +268,7 @@ def test_health_and_auth_config_stay_public(client):
     assert client.get("/auth/config").json() == {
         "auth_enabled": True, "registration_enabled": False, "local_login_enabled": True,
         "oidc_enabled": False, "oidc_provider_name": config.OIDC_PROVIDER_NAME,
+        "privacy_mode": "standard", "local_llm_model": config.LOCAL_LLM_MODEL,
     }
 
 
@@ -342,6 +343,7 @@ def test_auth_endpoints_are_404_when_authentication_is_disabled(client, monkeypa
     assert client.get("/auth/config").json() == {
         "auth_enabled": False, "registration_enabled": False, "local_login_enabled": False,
         "oidc_enabled": False, "oidc_provider_name": config.OIDC_PROVIDER_NAME,
+        "privacy_mode": "standard", "local_llm_model": config.LOCAL_LLM_MODEL,
     }
 
 

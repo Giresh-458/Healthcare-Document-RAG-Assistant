@@ -14,6 +14,7 @@ from app.config import (
     OPENAI_CHAT_MODEL,
     TOP_K,
 )
+from app import config as _config
 from app.grounding import ungrounded_numbers, warning_for as grounding_warning
 from app.llm_errors import is_provider_auth_error
 from app.llm_text import message_text
@@ -49,6 +50,16 @@ def _gemini_chat_class():
     return _GEMINI_CHAT_CLASS
 
 
+def enforce_privacy_mode(provider: str, system1_enabled: bool = False) -> None:
+    """In strict mode, patient text may only go to the local model server."""
+    if not _config.STRICT:
+        return
+    if provider != "local":
+        raise ValueError("Strict privacy mode: only the local model provider is allowed.")
+    if system1_enabled:
+        raise ValueError("Strict privacy mode: the System 1 gate uses an external service and is disabled.")
+
+
 def get_llm(provider: str, api_key: str):
     """Instantiate the selected provider model.
 
@@ -57,6 +68,16 @@ def get_llm(provider: str, api_key: str):
     given one (ChatGoogleGenerativeAI's 0.7 default is overridden with None).
     Groq keeps temperature=0 for repeatable answers.
     """
+    if provider == "local":
+        if not _config.LOCAL_LLM_MODEL:
+            raise ValueError("LOCAL_LLM_MODEL is not configured on this server.")
+        from langchain_openai import ChatOpenAI
+        # Your own model server; the key is only for servers that insist on one.
+        return ChatOpenAI(
+            base_url=_config.LOCAL_LLM_BASE_URL, api_key=_config.LOCAL_LLM_API_KEY or "not-needed",
+            model=_config.LOCAL_LLM_MODEL, temperature=0,
+            timeout=_config.LOCAL_LLM_TIMEOUT_SECONDS, max_retries=0,
+        )
     if not api_key.strip():
         raise ValueError(f"API key for {provider} is required.")
     if provider == "groq":
@@ -757,6 +778,7 @@ def answer_question(
     System 1 Decision Gate (if enabled) -> System 2 LLM generates grounded answer -> Display answer with sources.
     """
     start_time = time.time()
+    enforce_privacy_mode(provider, system1_enabled)
 
     # A missing scope is not equivalent to an explicit request to search all indexed documents.
     if document_ids is None and document_names is None:

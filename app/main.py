@@ -39,7 +39,7 @@ from app.vector_store import (
     list_document_records,
 )
 from app.hybrid_retriever import patient_mentions
-from app.rag import answer_question, asks_about_self, self_reference_response, _resolve_contextual_followup
+from app.rag import enforce_privacy_mode, answer_question, asks_about_self, self_reference_response, _resolve_contextual_followup
 
 configure_logging()
 logger = logging.getLogger("healthrag.api")
@@ -178,7 +178,7 @@ MAX_HISTORY_MESSAGE_CHARS = 8000
 
 class AskRequest(BaseModel):
     question: str = Field(min_length=1, max_length=4000)
-    provider: Literal["openai", "groq", "gemini"] = "openai"
+    provider: Literal["openai", "groq", "gemini", "local"] = "openai"
     api_key: str = Field(default="", max_length=512)
     document_names: Optional[List[str]] = None  # legacy filename filter
     document_ids: Optional[List[str]] = None
@@ -338,6 +338,8 @@ def auth_config():
         "local_login_enabled": config.AUTH_ENABLED and config.LOCAL_LOGIN_ENABLED,
         "oidc_enabled": config.AUTH_ENABLED and config.OIDC_ENABLED,
         "oidc_provider_name": config.OIDC_PROVIDER_NAME,
+        "privacy_mode": config.PRIVACY_MODE,
+        "local_llm_model": config.LOCAL_LLM_MODEL,
     }
 
 
@@ -448,6 +450,8 @@ def change_password(change: PasswordChange, request: Request, user: Optional[aut
 def test_system1_endpoint(req: System1TestRequest, user: Optional[auth.User] = Depends(current_user)):
     """Probe connection to the selected System 1 provider with a non-sensitive sample."""
     from app.system1 import get_system1_adapter, System1AuthError, System1QuotaError, System1Error
+    if config.STRICT:
+        raise HTTPException(status_code=403, detail="Strict privacy mode: external System 1 services are disabled.")
     _enforce_rate_limit(
         "system1-test",
         user.owner_key if user is not None else _safe_component(req.session_id or "global", "session_id")[:64],  # rate-limit key only; no data access
@@ -620,6 +624,10 @@ def ask_question_endpoint(req: AskRequest, user: Optional[auth.User] = Depends(c
     if not question:
         raise HTTPException(status_code=400, detail="Question cannot be empty")
     session_id = _owner_key(user, req.session_id)
+    try:
+        enforce_privacy_mode(req.provider, req.system1_enabled)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
 
     # Streamlit sends the current turn as the final history item. Remove it
     # before resolving a context-only follow-up, then pass the same clean
@@ -745,7 +753,9 @@ def ask_question_endpoint(req: AskRequest, user: Optional[auth.User] = Depends(c
             )
         # Log the exception type and traceback only; the request body holds
         # API keys and health questions, so it is never logged.
-        logger.exception("Question could not be processed (provider=%s, error=%s)", req.provider, type(exc).__name__)
+        # Strict mode logs no traceback: provider errors can quote the prompt, which holds patient text.
+        logger.error("Question could not be processed (provider=%s, error=%s)", req.provider, type(exc).__name__,
+                     exc_info=not config.STRICT)
         raise HTTPException(
             status_code=502,
             detail=(
