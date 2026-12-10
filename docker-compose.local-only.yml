@@ -1,0 +1,65 @@
+# Strict, fully local deployment: patient text never leaves your servers.
+#
+# Use it together with docker-compose.yml:
+#
+#   docker compose -f docker-compose.yml -f docker-compose.local-only.yml --profile local-llm up -d --build
+#
+# What it changes:
+#   * The app has NO route to the internet. Its networks are internal-only: one
+#     shared with Caddy (so people can reach it) and one shared with the model
+#     server. Only Caddy sits on a network that can reach out (for certificates).
+#   * PRIVACY_MODE=strict, with the model server at http://ollama:11434/v1.
+#   * Optional model server (profile "local-llm"): Ollama, also with no internet.
+#     Use your own server instead by leaving the profile off and setting
+#     LOCAL_LLM_BASE_URL in .env to a host on your network.
+#
+# Because the app cannot reach the internet, single sign-on needs an identity
+# provider on a network the app can reach, and the LLM/System 1 provider
+# settings are not used. See docs/PRIVACY_AND_COMPLIANCE.md.
+#
+# Load the model once, from a machine with internet access (the model server
+# itself has none), into the volume the model server uses:
+#
+#   docker volume ls                       # find the volume, e.g. healthrag_ollama-models
+#   docker run --rm -v healthrag_ollama-models:/root/.ollama --entrypoint sh ollama/ollama:0.5.7 \
+#     -c "ollama serve & sleep 6 && ollama pull llama3.1:8b"
+#
+# Then set LOCAL_LLM_MODEL=llama3.1:8b (or the model you pulled) in .env.
+
+services:
+  app:
+    environment:
+      PRIVACY_MODE: strict
+      LOCAL_LLM_BASE_URL: ${LOCAL_LLM_BASE_URL:-http://ollama:11434/v1}
+      HF_HUB_OFFLINE: "1"
+    networks:
+      - edge
+      - models
+
+  caddy:
+    networks:
+      - public
+      - edge
+
+  ollama:
+    image: ollama/ollama:0.5.7
+    profiles: ["local-llm"]
+    restart: unless-stopped
+    volumes:
+      - ollama-models:/root/.ollama
+    networks:
+      - models
+    security_opt:
+      - no-new-privileges:true
+
+networks:
+  # Can reach the internet: Caddy only, for certificates and for publishing 80/443.
+  public: {}
+  # internal: true means no route out, only to other containers on the same network.
+  edge:
+    internal: true
+  models:
+    internal: true
+
+volumes:
+  ollama-models:

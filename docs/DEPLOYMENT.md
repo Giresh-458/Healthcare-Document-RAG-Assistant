@@ -11,7 +11,7 @@ browser ──HTTPS──▶ Caddy (80/443) ──HTTP──▶ app (Streamlit :
 
 Only Caddy publishes ports. Streamlit is reachable only through it, and the API listens on the app container's loopback address, so nothing can call it directly.
 
-This setup adds transport security and real client addresses. It does **not** make the application HIPAA-compliant: document text still goes to the LLM providers you configure, redaction is best-effort, and the application does not encrypt what it stores (see [Encrypting the data volume](#encrypting-the-data-volume)). Use synthetic data unless you have addressed those points separately.
+For real patient data also read [PRIVACY_AND_COMPLIANCE.md](PRIVACY_AND_COMPLIANCE.md) and use `docker-compose.local-only.yml`, which removes the app's route to the internet. This setup adds transport security and real client addresses. It does **not** make the application HIPAA-compliant: document text still goes to the LLM providers you configure, redaction is best-effort, and the application does not encrypt what it stores (see [Encrypting the data volume](#encrypting-the-data-volume)). Use synthetic data unless you have addressed those points separately.
 
 ## Quick start
 

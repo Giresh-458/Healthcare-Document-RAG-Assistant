@@ -129,6 +129,68 @@ jobs:
         if: always()
         run: docker compose down -v
 
+  local-only:
+    # The strict, fully local Compose setup: the app must run with strict privacy
+    # mode and must have no route to the internet.
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4
+      - name: Write .env
+        run: |
+          {
+            echo "DOMAIN=localhost"
+            echo "AUTH_SECRET_KEY=$(openssl rand -hex 32)"
+            echo "AUTH_BOOTSTRAP_USERNAME=ci-admin"
+            echo "AUTH_BOOTSTRAP_PASSWORD=ci-long-passphrase-123"
+            echo "DATA_ENCRYPTION_KEYS=$(openssl rand -base64 32 | tr '+/' '-_')"
+            echo "RETENTION_DAYS=30"
+            echo "PRIVACY_CONTACT=privacy@example.org"
+            echo "LOCAL_LLM_MODEL=llama3.1:8b"
+          } > .env
+      - name: Validate the compose files
+        run: docker compose -f docker-compose.yml -f docker-compose.local-only.yml --profile local-llm config -q
+      - name: Start the stack (without the model server image)
+        run: docker compose -f docker-compose.yml -f docker-compose.local-only.yml up -d --build
+      - name: Wait for the app
+        run: |
+          for i in $(seq 1 60); do
+            status=$(docker inspect --format '{{.State.Health.Status}}' "$(docker compose ps -q app)")
+            echo "app health: $status"
+            if [ "$status" = "healthy" ]; then break; fi
+            if [ "$status" = "unhealthy" ]; then docker compose logs app; exit 1; fi
+            sleep 5
+          done
+          [ "$status" = "healthy" ] || { docker compose logs app; exit 1; }
+      - name: Strict mode is active and the app is reachable only through Caddy
+        run: |
+          set -x
+          app=$(docker compose ps -q app)
+          docker exec "$app" python -c "
+          import json, urllib.request
+          cfg = json.load(urllib.request.urlopen('http://127.0.0.1:8000/auth/config'))
+          assert cfg['privacy_mode'] == 'strict', cfg
+          print('strict mode on, model:', cfg['local_llm_model'])
+          "
+          for i in $(seq 1 30); do curl -ksf https://localhost/_stcore/health >/dev/null && break; sleep 2; done
+          test "$(curl -ks https://localhost/_stcore/health)" = "ok"
+      - name: The app has no route to the internet
+        run: |
+          app=$(docker compose ps -q app)
+          if docker exec "$app" python -c "import urllib.request; urllib.request.urlopen('https://example.com', timeout=6)"; then
+            echo "the app reached the internet"; exit 1
+          fi
+          if docker exec "$app" python -c "import socket; socket.create_connection(('1.1.1.1', 443), timeout=6)"; then
+            echo "the app reached 1.1.1.1"; exit 1
+          fi
+          echo "no outside connectivity, as intended"
+      - name: Logs on failure
+        if: failure()
+        run: docker compose logs --no-color | tail -200
+      - name: Stop
+        if: always()
+        run: docker compose -f docker-compose.yml -f docker-compose.local-only.yml down -v
+
   docker:
     runs-on: ubuntu-latest
     timeout-minutes: 30
