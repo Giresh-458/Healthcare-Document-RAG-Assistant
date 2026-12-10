@@ -328,13 +328,6 @@ def has_password(user_id: str) -> bool:
     return bool(row) and row["password_hash"] != SSO_NO_PASSWORD
 
 
-def check_password(user_id: str, password: str) -> bool:
-    """Whether ``password`` is right for this user (does not count as a failed sign-in)."""
-    with _LOCK, _connect() as conn:
-        row = conn.execute("SELECT password_hash FROM users WHERE id=?", (user_id,)).fetchone()
-    return bool(row) and len(password or "") <= _MAX_PASSWORD_CHARS and verify_password(password or "", row["password_hash"])
-
-
 def find_user(username: str) -> Optional[User]:
     with _LOCK, _connect() as conn:
         row = conn.execute("SELECT id, username FROM users WHERE username_key=?", ((username or "").strip().casefold(),)).fetchone()

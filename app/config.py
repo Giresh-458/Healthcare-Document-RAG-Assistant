@@ -227,6 +227,17 @@ def _read_key_file(path: str) -> str:
 # secrets) is read instead of the variable when DATA_ENCRYPTION_KEYS_FILE is set.
 _keys_file = os.getenv("DATA_ENCRYPTION_KEYS_FILE", "").strip()
 DATA_ENCRYPTION_KEYS = parse_encryption_keys(_read_key_file(_keys_file) if _keys_file else os.getenv("DATA_ENCRYPTION_KEYS", ""))
+# While encryption is on, stored values that are not encrypted are refused: a plain value
+# there is either forged or left over from before encryption. Set this to true ONLY while
+# migrating older data (`python -m app.rekey` can always read it); never in strict mode.
+DATA_ENCRYPTION_ALLOW_PLAINTEXT = _bool_env("DATA_ENCRYPTION_ALLOW_PLAINTEXT", False)
+
+# Keys that sign the audit trail (same format as the data keys). The first signs new entries;
+# older ones stay configured so earlier entries still verify. Keep them OUTSIDE the data
+# directory and separate from the data keys. Without them the trail is signed with a key
+# derived from AUTH_SECRET_KEY, which cannot be rotated without breaking verification.
+_audit_keys_file = os.getenv("AUDIT_KEYS_FILE", "").strip()
+AUDIT_KEYS = parse_encryption_keys(_read_key_file(_audit_keys_file) if _audit_keys_file else os.getenv("AUDIT_KEYS", ""))
 
 # ── Privacy mode ───────────────────────────────────────────────────────────
 # "strict" is for deployments that handle real patient data. It fails closed:
@@ -304,6 +315,12 @@ if STRICT:
         _strict_problems.append("RETENTION_DAYS must be greater than 0 (decide how long records are kept)")
     if not DATA_ENCRYPTION_KEYS:
         _strict_problems.append("DATA_ENCRYPTION_KEYS must hold an encryption key (python -m app.crypto generate-key)")
+    if DATA_ENCRYPTION_ALLOW_PLAINTEXT:
+        _strict_problems.append("DATA_ENCRYPTION_ALLOW_PLAINTEXT must not be set")
+    if not AUDIT_KEYS:
+        _strict_problems.append("AUDIT_KEYS must hold a key that signs the audit trail, kept outside the data directory")
+    if not AUTH_SECRET_KEY:
+        _strict_problems.append("AUTH_SECRET_KEY must be set explicitly (a generated key would sit next to the data)")
     if LOG_LEVEL_NAME == "DEBUG":
         _strict_problems.append("LOG_LEVEL must not be DEBUG")
     if _strict_problems:

@@ -144,6 +144,7 @@ jobs:
             echo "AUTH_BOOTSTRAP_USERNAME=ci-admin"
             echo "AUTH_BOOTSTRAP_PASSWORD=ci-long-passphrase-123"
             echo "DATA_ENCRYPTION_KEYS=$(openssl rand -base64 32 | tr '+/' '-_')"
+            echo "AUDIT_KEYS=$(openssl rand -base64 32 | tr '+/' '-_')"
             echo "RETENTION_DAYS=30"
             echo "PRIVACY_CONTACT=privacy@example.org"
             echo "LOCAL_LLM_MODEL=llama3.1:8b"

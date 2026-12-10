@@ -85,13 +85,29 @@ def encrypt_file_bytes(data: bytes, aad: bytes) -> bytes:
     return FILE_MAGIC + _seal(data, aad)
 
 
-def decrypt_file_bytes(blob: bytes, aad: bytes) -> bytes:
-    """Plain bytes of a stored file. Unencrypted files are returned as they are, except in strict mode."""
+def _plaintext_acceptable(allow_plaintext: Optional[bool]) -> bool:
+    """Whether a stored value that is not encrypted may be used as it is.
+
+    Without keys nothing is encrypted, so plain data is normal. With keys it is not:
+    anyone who can write to the store could otherwise swap a ciphertext for forged
+    plain text. Only an explicit migration setting (never in strict mode) allows it.
+    """
+    if allow_plaintext:
+        return True  # an explicit migration call (app/rekey.py); nothing else passes this
+    if config.STRICT:
+        return False
+    if not enabled():
+        return True
+    return config.DATA_ENCRYPTION_ALLOW_PLAINTEXT
+
+
+def decrypt_file_bytes(blob: bytes, aad: bytes, allow_plaintext: Optional[bool] = None) -> bytes:
+    """Plain bytes of a stored file."""
     if is_encrypted_file(blob):
         return _open(blob[len(FILE_MAGIC):], aad)
-    if config.STRICT:
-        raise DecryptionError("Stored file is not encrypted, which strict privacy mode does not accept.")
-    return blob
+    if _plaintext_acceptable(allow_plaintext):
+        return blob
+    raise DecryptionError("Stored file is not encrypted although encryption is required here.")
 
 
 # ── text ─────────────────────────────────────────────────────────────────────
@@ -103,17 +119,27 @@ def encrypt_text(text: str, aad: str) -> str:
     return TEXT_PREFIX + base64.urlsafe_b64encode(_seal(text.encode("utf-8"), aad.encode("utf-8"))).decode("ascii")
 
 
-def decrypt_text(value: str, aad: str) -> str:
-    """Plain text of a stored value. Unencrypted values are returned as they are, except in strict mode."""
+def decrypt_text(value: str, aad: str, allow_plaintext: Optional[bool] = None) -> str:
+    """Plain text of a stored value."""
     if value.startswith(TEXT_PREFIX):
         try:
             blob = base64.urlsafe_b64decode(value[len(TEXT_PREFIX):].encode("ascii"))
         except ValueError:
             raise DecryptionError("Stored record is malformed.")
         return _open(blob, aad.encode("utf-8")).decode("utf-8")
-    if config.STRICT:
-        raise DecryptionError("Stored text is not encrypted, which strict privacy mode does not accept.")
-    return value
+    if _plaintext_acceptable(allow_plaintext):
+        return value
+    raise DecryptionError("Stored text is not encrypted although encryption is required here.")
+
+
+def chunk_aad(chunk_id: str, metadata: Optional[dict]) -> str:
+    """What a stored text chunk is bound to: its ID AND the owner and document its metadata names.
+
+    The metadata is not authenticated by itself. Binding it here means a chunk whose
+    session_id or document_id was edited (to hand it to another user) fails to decrypt.
+    """
+    metadata = metadata or {}
+    return f"{chunk_id}|{metadata.get('session_id', '')}|{metadata.get('document_id', '')}"
 
 
 # ── duplicate detection ──────────────────────────────────────────────────────

@@ -18,12 +18,14 @@ STRICT_ENV = {
     "LOCAL_LLM_BASE_URL": "http://127.0.0.1:11434/v1", "RETENTION_DAYS": "30",
     "DATA_ENCRYPTION_KEYS": base64.urlsafe_b64encode(b"k" * 32).decode(),
     "PRIVACY_CONTACT": "privacy@hospital.example",
+    "AUTH_SECRET_KEY": "k" * 40,
+    "AUDIT_KEYS": base64.urlsafe_b64encode(b"a" * 32).decode(),
 }
 
 
 def _config_result(**env):
     clean = {k: v for k, v in os.environ.items()
-             if not k.startswith(("PRIVACY_", "LOCAL_LLM", "OIDC_", "AUTH_", "RETENTION", "LOG_LEVEL", "HF_HUB", "DATA_ENCRYPTION"))}
+             if not k.startswith(("PRIVACY_", "LOCAL_LLM", "OIDC_", "AUTH_", "RETENTION", "LOG_LEVEL", "HF_HUB", "DATA_ENCRYPTION", "AUDIT_"))}
     clean.update(env)
     clean["DATA_DIR"] = os.environ["DATA_DIR"]
     return subprocess.run([sys.executable, "-c", "import app.config"], capture_output=True, text=True, env=clean, cwd=ROOT)
@@ -40,6 +42,8 @@ def test_a_complete_strict_configuration_loads():
     ("RETENTION_DAYS", "RETENTION_DAYS"),
     ("DATA_ENCRYPTION_KEYS", "DATA_ENCRYPTION_KEYS"),
     ("PRIVACY_CONTACT", "PRIVACY_CONTACT"),
+    ("AUDIT_KEYS", "AUDIT_KEYS"),
+    ("AUTH_SECRET_KEY", "AUTH_SECRET_KEY"),
 ])
 def test_strict_mode_refuses_to_start_without_its_safeguards(remove, message):
     env = {k: v for k, v in STRICT_ENV.items() if k != remove}

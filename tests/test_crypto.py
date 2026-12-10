@@ -83,13 +83,19 @@ def test_the_wrong_key_cannot_decrypt_and_old_keys_still_can(keys):
     assert crypto.decrypt_text(new, aad="c") == "written under key B"  # new data no longer needs key A
 
 
-def test_strict_mode_refuses_plaintext_but_standard_mode_reads_older_data(keys, monkeypatch):
+def test_plaintext_is_refused_while_keys_are_configured_unless_migrating(keys, monkeypatch):
+    """A plain value in an encrypted store is forged or left over; reading it needs an explicit migration setting."""
+    with pytest.raises(crypto.DecryptionError, match="not encrypted"):
+        crypto.decrypt_text("older plain text", aad="c")
+    with pytest.raises(crypto.DecryptionError, match="not encrypted"):
+        crypto.decrypt_file_bytes(b"%PDF-1.4 old", crypto.file_aad("s", "d"))
+    monkeypatch.setattr(config, "DATA_ENCRYPTION_ALLOW_PLAINTEXT", True)
     assert crypto.decrypt_text("older plain text", aad="c") == "older plain text"
     assert crypto.decrypt_file_bytes(b"%PDF-1.4 old", crypto.file_aad("s", "d")) == b"%PDF-1.4 old"
-    monkeypatch.setattr(config, "STRICT", True)
-    with pytest.raises(crypto.DecryptionError, match="strict"):
+    monkeypatch.setattr(config, "STRICT", True)   # strict mode never reads plaintext, whatever the setting
+    with pytest.raises(crypto.DecryptionError):
         crypto.decrypt_text("older plain text", aad="c")
-    with pytest.raises(crypto.DecryptionError, match="strict"):
+    with pytest.raises(crypto.DecryptionError):
         crypto.decrypt_file_bytes(b"%PDF-1.4 old", crypto.file_aad("s", "d"))
 
 
@@ -264,10 +270,13 @@ def test_rekey_rotates_keys_and_encrypts_older_plain_data(store, keys, monkeypat
     plain_id = _upload(client, "old.pdf").json()["document_id"]
     assert not any(t.startswith(crypto.TEXT_PREFIX) for t in collection.get(include=["documents"])["documents"])
 
-    # Encryption is switched on: older data stays readable, new data is encrypted under key A.
+    # Encryption is switched on: older data is readable only during the explicit migration window.
     keys(KEY_A)
     new_id = _upload(client, "new.pdf", original + b"\n% another").json()["document_id"]
+    assert client.get("/document-pdf", params={"document_id": plain_id, "session_id": SESSION}).status_code == 500
+    monkeypatch.setattr(config, "DATA_ENCRYPTION_ALLOW_PLAINTEXT", True)
     assert client.get("/document-pdf", params={"document_id": plain_id, "session_id": SESSION}).content == original
+    monkeypatch.setattr(config, "DATA_ENCRYPTION_ALLOW_PLAINTEXT", False)
 
     # Rotate: key B first, key A kept; rekey brings everything under key B.
     keys(KEY_B, KEY_A)

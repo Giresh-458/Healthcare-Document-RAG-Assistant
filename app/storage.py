@@ -32,15 +32,20 @@ def store_upload(temp_path: str, final_path: str, session_id: str, document_id: 
     os.replace(staging, final_path)
 
 
-def seal_file(path: str, session_id: str, document_id: str) -> None:
-    """Encrypt a stored file in place with the current key (also re-encrypts under a new key)."""
+def seal_file(path: str, session_id: str, document_id: str) -> bytes:
+    """Encrypt a stored file in place with the current key (also re-encrypts under a new key).
+
+    Reads plain files too: this is the migration path. Returns the plain bytes, so the
+    caller can fingerprint them.
+    """
     aad = crypto.file_aad(session_id, document_id)
     with open(path, "rb") as handle:
-        plain = crypto.decrypt_file_bytes(handle.read(), aad)
+        plain = crypto.decrypt_file_bytes(handle.read(), aad, allow_plaintext=True)
     staging = path + ".sealing"
     with open(staging, "wb") as handle:
         handle.write(crypto.encrypt_file_bytes(plain, aad))
     os.replace(staging, path)
+    return plain
 
 
 def read_upload(path: str, session_id: str, document_id: str) -> bytes:
@@ -60,11 +65,19 @@ def _remove_file(path: str) -> bool:
         return False
 
 
+def _forget_search_caches() -> None:
+    """Drop cached search indexes: they hold the words of documents that were just deleted."""
+    from app.hybrid_retriever import HybridRetriever
+
+    HybridRetriever.clear_cache()
+
+
 def delete_upload(upload_dir: str, session_id: str, document_id: str) -> Optional[Dict]:
     """Delete one upload's indexed chunks and stored PDF. None if it does not exist."""
     records = delete_document_by_id(session_id, document_id)
     if not records:
         return None
+    _forget_search_caches()
     files_removed = sum(
         _remove_file(upload_path(upload_dir, session_id, document_id, r["document_name"]))
         for r in records
@@ -74,6 +87,10 @@ def delete_upload(upload_dir: str, session_id: str, document_id: str) -> Optiona
         "document_names": [r["document_name"] for r in records],
         "files_removed": files_removed,
     }
+
+
+def forget_search_caches() -> None:
+    _forget_search_caches()
 
 
 def erase_owner_files(upload_dir: str, owner_key: str, records: Iterable[Dict]) -> int:
@@ -106,6 +123,8 @@ def purge_expired(upload_dir: str, retention_days: int, now: Optional[float] = N
     if backfilled:
         logger.info("Retention: timestamped %d chunk(s) indexed before upload times were recorded", backfilled)
     records = purge_expired_documents(retention_days, now=now)
+    if records:
+        _forget_search_caches()
     files = 0
     for r in records:
         if r["session_id"] and r["document_id"] and r["document_name"]:

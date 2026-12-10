@@ -483,7 +483,7 @@ async def export_my_data(user: Optional[auth.User] = Depends(current_user)):
     """A zip with the user's documents, a manifest and their activity."""
     _require_auth_enabled()
     _enforce_rate_limit("export", user.owner_key, 5, 60)
-    _audit("export", user)
+    await run_in_threadpool(_audit, "export", user)
     spool = await run_in_threadpool(data_rights.build_export, user, UPLOAD_DIR)
 
     def stream():
@@ -655,7 +655,7 @@ async def upload_document(
                 "pages_processed": 0,
             }
 
-        _audit("upload", user, document_id=document_id)
+        await run_in_threadpool(_audit, "upload", user, document_id=document_id)  # file I/O: off the event loop
         # PDF parsing, OCR and embedding are CPU-bound and blocking: run them
         # in a worker thread so the event loop keeps serving other requests.
         page_count, chunk_count = await run_in_threadpool(

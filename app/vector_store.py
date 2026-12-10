@@ -127,7 +127,10 @@ def add_documents(
     # Embed before writing, so embedding failures do not leave a partial upload.
     vectors = get_embeddings_model().embed_documents(texts)
     # The vectors are computed from the plain text above; only the stored text is encrypted.
-    stored_texts = [crypto.encrypt_text(text, aad=chunk_id) for text, chunk_id in zip(texts, ids)]
+    stored_texts = [
+        crypto.encrypt_text(text, aad=crypto.chunk_aad(chunk_id, meta))
+        for text, chunk_id, meta in zip(texts, ids, metadatas)
+    ]
     collection.upsert(ids=ids, embeddings=vectors, metadatas=metadatas, documents=stored_texts)
 
 
@@ -173,7 +176,7 @@ def search_documents(question: str, session_id: str = "global") -> List[Dict]:
         where={"session_id": session_id},
     )
     return [
-        {"text": crypto.decrypt_text(text, aad=chunk_id), "metadata": metadata}
+        {"text": crypto.decrypt_text(text, aad=crypto.chunk_aad(chunk_id, metadata)), "metadata": metadata}
         for chunk_id, text, metadata in zip(
             (result.get("ids") or [[]])[0],
             (result.get("documents") or [[]])[0],

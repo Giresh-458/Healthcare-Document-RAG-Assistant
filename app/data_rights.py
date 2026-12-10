@@ -12,11 +12,20 @@ from datetime import datetime, timezone
 from typing import Optional
 
 from app import audit, auth, config, crypto
-from app.storage import erase_owner_files, read_upload, upload_path
+from app.storage import erase_owner_files, forget_search_caches, read_upload, upload_path
 from app.vector_store import delete_all_for_session, list_document_records
 
 _MAX_ACTIVITY_ENTRIES = 10_000
 _SAFE_NAME = re.compile(r"[^A-Za-z0-9_.-]")
+
+
+def _refuse(user: auth.User, reason: str, message: str) -> None:
+    """Record a refused erasure (a guessing attempt looks exactly like this), then refuse."""
+    try:
+        audit.record("erase_refused", user_id=user.id, reason=reason)
+    except audit.AuditError:
+        pass  # a refusal changes nothing, so a logging fault must not turn it into an error
+    raise ErasureRefused(message)
 
 
 class ErasureRefused(Exception):
@@ -46,20 +55,20 @@ def build_export(user: auth.User, upload_dir: str):
             archive_name = f"documents/{document_id[:8]}_{_SAFE_NAME.sub('_', os.path.basename(record['document_name']))}"
             archive.writestr(archive_name, content)
             documents.append({**entry, "file": archive_name})
-        activity = []
+        activity, truncated, available = [], False, True
         try:
-            for item in audit.export():
-                if item["user_id"] == user.id:
-                    activity.append({k: item[k] for k in ("time", "event", "ip", "details")})
-                if len(activity) >= _MAX_ACTIVITY_ENTRIES:
-                    break
-        except audit.AuditError:
-            activity = []
+            entries, truncated = audit.entries_for_user(user.id, _MAX_ACTIVITY_ENTRIES)
+            activity = [{k: item[k] for k in ("time", "event", "ip", "details")} for item in entries]
+        except Exception:
+            # A locked or unreadable log must not stop people getting their documents.
+            available = False
         archive.writestr("manifest.json", json.dumps({
             "exported_at": datetime.now(timezone.utc).isoformat(),
             "account": {"username": user.username},
             "documents": documents,
             "documents_without_a_stored_file": skipped,
+            "activity_available": available,
+            "activity_truncated": truncated,
             "note": "Documents are your uploaded files. Activity lists actions on your account; it never contains document text or questions.",
         }, indent=2))
         archive.writestr("activity.json", json.dumps(activity, indent=2))
@@ -77,9 +86,15 @@ def erase_account(user: auth.User, upload_dir: str, confirm_username: str, passw
     """
     if actor is None:
         if (confirm_username or "").strip().casefold() != user.username.casefold():
-            raise ErasureRefused("Type your username exactly to confirm.")
-        if auth.has_password(user.id) and not auth.check_password(user.id, password or ""):
-            raise ErasureRefused("The password is incorrect.")
+            _refuse(user, "username", "Type your username exactly to confirm.")
+        if auth.has_password(user.id):
+            # The same checks as signing in: wrong guesses count towards the lockout.
+            try:
+                auth.authenticate(user.username, password or "")
+            except auth.AccountLocked as exc:
+                _refuse(user, "locked", str(exc))
+            except auth.InvalidCredentials:
+                _refuse(user, "password", "The password is incorrect.")
     try:
         audit.record("erase_account", user_id=actor or user.id, target=user.id)
     except audit.AuditError:
@@ -88,4 +103,5 @@ def erase_account(user: auth.User, upload_dir: str, confirm_username: str, passw
     records = delete_all_for_session(user.owner_key)
     files = erase_owner_files(upload_dir, user.owner_key, records)
     auth.erase_user_row(user.id)
+    forget_search_caches()  # cached search indexes hold the words of what was just erased
     return {"documents": len(records), "files": files}

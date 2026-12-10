@@ -163,8 +163,9 @@ class HybridRetriever:
 
     @classmethod
     def clear_cache(cls):
-        """Explicitly clear the BM25 index cache."""
-        _BM25_CACHE.clear()
+        """Forget every cached search index (also called whenever documents are deleted)."""
+        with _BM25_LOCK:
+            _BM25_CACHE.clear()
 
     @staticmethod
     def get_all_chunks(
@@ -195,7 +196,7 @@ class HybridRetriever:
             results.get("ids") or [],
         )
         chunks = [
-            {"id": doc_id, "text": crypto.decrypt_text(text, aad=doc_id), "metadata": metadata}
+            {"id": doc_id, "text": crypto.decrypt_text(text, aad=crypto.chunk_aad(doc_id, metadata)), "metadata": metadata}
             for doc_id, text, metadata in zip(ids, documents, metadatas)
         ]
 

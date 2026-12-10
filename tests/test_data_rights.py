@@ -301,12 +301,14 @@ def test_the_audit_trail_keeps_only_the_pseudonymous_id_after_erasure(client):
     assert "alice" not in json.dumps(list(audit.export()))
 
 
-def test_a_failed_password_check_does_not_count_towards_lockout(client, monkeypatch):
+def test_wrong_passwords_on_the_erase_form_count_towards_lockout(client, monkeypatch):
+    """Guessing a password through the erase form is guessing like any other, and is limited alike."""
     monkeypatch.setattr(config, "AUTH_MAX_FAILED_ATTEMPTS", 2)
     _, headers = _user("alice")
-    for _ in range(3):
+    for _ in range(2):
         client.post("/me/erase", headers=headers, json={"confirm_username": "alice", "password": "wrong password!!"})
-    assert client.post("/auth/login", json={"username": "alice", "password": PASSWORD}).status_code == 200
+    assert client.post("/auth/login", json={"username": "alice", "password": PASSWORD}).status_code == 429
+    assert auth.find_user("alice") is not None
 
 
 def _break_audit(monkeypatch, tmp_path):
