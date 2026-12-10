@@ -18,12 +18,12 @@ from contextlib import asynccontextmanager
 from typing import Dict, List, Literal, Optional
 
 from fastapi import Depends, FastAPI, File, Form, Header, HTTPException, Request, UploadFile
-from fastapi.responses import JSONResponse, Response
+from fastapi.responses import JSONResponse, Response, StreamingResponse
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field, field_validator
 from starlette.concurrency import run_in_threadpool
 
-from app import audit, auth, config, crypto, oidc
+from app import audit, auth, config, crypto, data_rights, oidc, privacy
 from app.config import METRICS_DIR, configure_logging
 from app.llm_errors import is_provider_auth_error
 from app.pdf_processor import process_pdf
@@ -257,6 +257,17 @@ def current_user(authorization: Optional[str] = Header(default=None)) -> Optiona
     return user
 
 
+def consenting_user(user: Optional[auth.User] = Depends(current_user)) -> Optional[auth.User]:
+    """The signed-in user, once they have accepted the current privacy notice (when one is required)."""
+    if user is not None and config.REQUIRE_CONSENT and auth.get_consent(user.id) != privacy.notice_version():
+        raise HTTPException(
+            status_code=403,
+            detail="You must accept the current privacy notice before using this service.",
+            headers={"X-Consent-Required": "true"},
+        )
+    return user
+
+
 def _owner_key(user: Optional[auth.User], session_id: Optional[str]) -> str:
     """Who owns the data this request touches.
 
@@ -431,6 +442,84 @@ def oidc_exchange(
     return _token_response(user)
 
 
+class ConsentAcceptance(BaseModel):
+    version: str = Field(min_length=1, max_length=64)
+
+
+class ErasureRequest(BaseModel):
+    confirm_username: str = Field(min_length=1, max_length=64)
+    password: str = Field(default="", max_length=1024)
+
+
+@app.get("/privacy/notice")
+def privacy_notice():
+    """The notice people must accept (public, so it can be read before signing in)."""
+    return privacy.notice()
+
+
+@app.get("/me/consent")
+def consent_status(user: Optional[auth.User] = Depends(current_user)):
+    _require_auth_enabled()
+    version = privacy.notice_version()
+    return {
+        "required": config.REQUIRE_CONSENT,
+        "accepted": auth.get_consent(user.id) == version,
+        "version": version,
+    }
+
+
+@app.post("/me/consent")
+def accept_consent(acceptance: ConsentAcceptance, user: Optional[auth.User] = Depends(current_user)):
+    _require_auth_enabled()
+    if acceptance.version != privacy.notice_version():
+        raise HTTPException(status_code=409, detail="The privacy notice has changed. Please read the current version.")
+    _audit("consent_accepted", user, version=acceptance.version)
+    auth.record_consent(user.id, acceptance.version)
+    return {"accepted": True, "version": acceptance.version}
+
+
+@app.get("/me/export")
+async def export_my_data(user: Optional[auth.User] = Depends(current_user)):
+    """A zip with the user's documents, a manifest and their activity."""
+    _require_auth_enabled()
+    _enforce_rate_limit("export", user.owner_key, 5, 60)
+    _audit("export", user)
+    spool = await run_in_threadpool(data_rights.build_export, user, UPLOAD_DIR)
+
+    def stream():
+        try:
+            while True:
+                chunk = spool.read(1024 * 1024)
+                if not chunk:
+                    break
+                yield chunk
+        finally:
+            spool.close()
+
+    stamp = time.strftime("%Y%m%d", time.gmtime())
+    return StreamingResponse(
+        stream(), media_type="application/zip",
+        headers={"Content-Disposition": f'attachment; filename="healthrag-export-{stamp}.zip"'},
+    )
+
+
+@app.post("/me/erase")
+async def erase_my_data(request_body: ErasureRequest, user: Optional[auth.User] = Depends(current_user)):
+    """Permanently delete the user's account and every document they uploaded."""
+    _require_auth_enabled()
+    _enforce_rate_limit("erase", user.owner_key, 5, 60)
+    try:
+        result = await run_in_threadpool(
+            data_rights.erase_account, user, UPLOAD_DIR, request_body.confirm_username, request_body.password,
+        )
+    except data_rights.ErasureRefused as exc:
+        raise HTTPException(status_code=403, detail=str(exc))
+    except audit.AuditError:
+        raise HTTPException(status_code=503, detail="The audit trail is unavailable, so the request was not processed")
+    logger.info("Account erased (%d document(s), %d file(s))", result["documents"], result["files"])
+    return {"erased": True, **result}
+
+
 @app.get("/auth/me")
 def whoami(user: Optional[auth.User] = Depends(current_user)):
     _require_auth_enabled()
@@ -515,7 +604,7 @@ async def upload_document(
     file: UploadFile = File(...),
     session_id: Optional[str] = Form(None),
     patient_label: str = Form(""),
-    user: Optional[auth.User] = Depends(current_user),
+    user: Optional[auth.User] = Depends(consenting_user),
 ):
     safe_session = _owner_key(user, session_id)
     filename = _safe_component(file.filename or "", "filename")
@@ -602,7 +691,7 @@ async def upload_document(
 def get_document_pdf(
     document_id: str,
     session_id: Optional[str] = None,
-    user: Optional[auth.User] = Depends(current_user),
+    user: Optional[auth.User] = Depends(consenting_user),
 ):
     """Serve a PDF by unique upload ID, never by a potentially duplicated filename."""
     safe_session = _owner_key(user, session_id)
@@ -630,7 +719,7 @@ def get_document_pdf(
 
 
 @app.post("/ask", dependencies=[Depends(require_app_token)])
-def ask_question_endpoint(req: AskRequest, user: Optional[auth.User] = Depends(current_user)):
+def ask_question_endpoint(req: AskRequest, user: Optional[auth.User] = Depends(consenting_user)):
     question = req.question.strip()
     if not question:
         raise HTTPException(status_code=400, detail="Question cannot be empty")
@@ -780,7 +869,7 @@ def ask_question_endpoint(req: AskRequest, user: Optional[auth.User] = Depends(c
 
 
 @app.get("/documents", dependencies=[Depends(require_app_token)])
-def get_documents(session_id: Optional[str] = None, user: Optional[auth.User] = Depends(current_user)):
+def get_documents(session_id: Optional[str] = None, user: Optional[auth.User] = Depends(consenting_user)):
     safe_session = _owner_key(user, session_id)
     return {"documents": list_documents(safe_session), "records": list_document_records(safe_session)}
 
@@ -789,7 +878,7 @@ def get_documents(session_id: Optional[str] = None, user: Optional[auth.User] = 
 def delete_document_endpoint(
     document_id: str,
     session_id: Optional[str] = None,
-    user: Optional[auth.User] = Depends(current_user),
+    user: Optional[auth.User] = Depends(consenting_user),
 ):
     """Delete one upload (indexed chunks and stored PDF) from this session only."""
     safe_session = _owner_key(user, session_id)

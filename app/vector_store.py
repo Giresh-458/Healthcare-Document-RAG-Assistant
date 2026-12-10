@@ -209,6 +209,24 @@ def delete_document_by_id(session_id: str, document_id: str) -> List[Dict]:
     return [{"document_id": document_id, "document_name": name} for name in sorted(names) if name]
 
 
+def delete_all_for_session(session_id: str) -> List[Dict]:
+    """Delete every chunk owned by ``session_id`` (a user's whole index).
+
+    Returns the distinct (document_id, document_name) records, so the caller can
+    remove the stored files. Scoped by owner: it can never touch another user's data.
+    """
+    found = collection.get(where={"session_id": session_id}, include=["metadatas"])
+    ids = found.get("ids") or []
+    if not ids:
+        return []
+    records = {
+        ((meta or {}).get("document_id", ""), (meta or {}).get("document_name", ""))
+        for meta in (found.get("metadatas") or [])
+    }
+    collection.delete(ids=ids)
+    return [{"document_id": d, "document_name": n} for d, n in sorted(records) if d and n]
+
+
 def purge_expired_documents(retention_days: int, now: Optional[float] = None) -> List[Dict]:
     """Delete chunks uploaded more than ``retention_days`` ago.
 

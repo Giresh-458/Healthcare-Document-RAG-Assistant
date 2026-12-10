@@ -282,8 +282,20 @@ def validate_local_llm_url(url: str) -> None:
         )
 
 
+# Who runs the service, and who people can contact about their data (shown in the privacy notice).
+ORGANISATION_NAME = os.getenv("ORGANISATION_NAME", "").strip() or "the organisation that operates this service"
+PRIVACY_CONTACT = os.getenv("PRIVACY_CONTACT", "").strip()
+# Replace the built-in notice template with your own text (a file path).
+PRIVACY_NOTICE_FILE = os.getenv("PRIVACY_NOTICE_FILE", "").strip()
+# Users must accept the current notice before using the service (needs accounts).
+REQUIRE_CONSENT = _bool_env("REQUIRE_CONSENT", STRICT)
+
 if STRICT:
     _strict_problems = []
+    if not PRIVACY_CONTACT:
+        _strict_problems.append("PRIVACY_CONTACT must give people a way to contact you about their data")
+    if not REQUIRE_CONSENT:
+        _strict_problems.append("REQUIRE_CONSENT must stay true")
     if not AUTH_ENABLED:
         _strict_problems.append("AUTH_ENABLED must be true")
     if not LOCAL_LLM_MODEL:

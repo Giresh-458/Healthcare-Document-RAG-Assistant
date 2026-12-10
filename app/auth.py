@@ -144,6 +144,9 @@ def _connect() -> sqlite3.Connection:
         " locked_until INTEGER NOT NULL DEFAULT 0,"
         " disabled INTEGER NOT NULL DEFAULT 0)"
     )
+    if "consent_version" not in {row[1] for row in conn.execute("PRAGMA table_info(users)")}:
+        conn.execute("ALTER TABLE users ADD COLUMN consent_version TEXT NOT NULL DEFAULT ''")
+        conn.execute("ALTER TABLE users ADD COLUMN consented_at INTEGER NOT NULL DEFAULT 0")
     conn.execute(
         "CREATE TABLE IF NOT EXISTS oidc_identities ("
         " issuer TEXT NOT NULL,"
@@ -306,6 +309,45 @@ def find_or_create_oidc_user(issuer: str, subject: str, username_hint: str = "")
     return User(id=user_id, username=username)
 
 
+def get_consent(user_id: str) -> str:
+    """The privacy-notice version this user accepted ("" if none)."""
+    with _LOCK, _connect() as conn:
+        row = conn.execute("SELECT consent_version FROM users WHERE id=?", (user_id,)).fetchone()
+    return row["consent_version"] if row else ""
+
+
+def record_consent(user_id: str, version: str) -> None:
+    with _LOCK, _connect() as conn:
+        conn.execute("UPDATE users SET consent_version=?, consented_at=? WHERE id=?", (version, int(time.time()), user_id))
+
+
+def has_password(user_id: str) -> bool:
+    """False for single sign-on users, who have no local password."""
+    with _LOCK, _connect() as conn:
+        row = conn.execute("SELECT password_hash FROM users WHERE id=?", (user_id,)).fetchone()
+    return bool(row) and row["password_hash"] != SSO_NO_PASSWORD
+
+
+def check_password(user_id: str, password: str) -> bool:
+    """Whether ``password`` is right for this user (does not count as a failed sign-in)."""
+    with _LOCK, _connect() as conn:
+        row = conn.execute("SELECT password_hash FROM users WHERE id=?", (user_id,)).fetchone()
+    return bool(row) and len(password or "") <= _MAX_PASSWORD_CHARS and verify_password(password or "", row["password_hash"])
+
+
+def find_user(username: str) -> Optional[User]:
+    with _LOCK, _connect() as conn:
+        row = conn.execute("SELECT id, username FROM users WHERE username_key=?", ((username or "").strip().casefold(),)).fetchone()
+    return User(id=row["id"], username=row["username"]) if row else None
+
+
+def erase_user_row(user_id: str) -> None:
+    """Delete the account and its single sign-on links. Documents are erased by app/data_rights.py."""
+    with _LOCK, _connect() as conn:
+        conn.execute("DELETE FROM oidc_identities WHERE user_id=?", (user_id,))
+        conn.execute("DELETE FROM users WHERE id=?", (user_id,))
+
+
 def service_secret() -> str:
     """Proves a request to /auth/oidc/exchange comes from this deployment's own UI.
 
@@ -438,8 +480,8 @@ def _record_admin(event: str, **details) -> None:
 
 
 def _cli(argv) -> int:
-    usage = "usage: python -m app.auth create-user NAME | disable-user NAME | enable-user NAME"
-    if len(argv) != 2 or argv[0] not in {"create-user", "disable-user", "enable-user"}:
+    usage = "usage: python -m app.auth create-user NAME | disable-user NAME | enable-user NAME | erase-user NAME"
+    if len(argv) != 2 or argv[0] not in {"create-user", "disable-user", "enable-user", "erase-user"}:
         print(usage, file=sys.stderr)
         return 2
     command, name = argv
@@ -452,6 +494,16 @@ def _cli(argv) -> int:
             user = create_user(name, password)
             _record_admin("admin_create_user", target=user.id)
             print(f"Created user {user.username}")
+        elif command == "erase-user":
+            # An administrator carrying out a person's erasure request: all their documents and the account.
+            from app import data_rights
+
+            target = find_user(name)
+            if target is None:
+                print("No such user.", file=sys.stderr)
+                return 1
+            result = data_rights.erase_account(target, os.getenv("UPLOAD_DIR", "data/uploads"), "", "", actor="cli")
+            print(f"Erased {name}: {result['documents']} document(s), {result['files']} file(s).")
         else:
             if not set_disabled(name, command == "disable-user"):
                 print("No such user.", file=sys.stderr)

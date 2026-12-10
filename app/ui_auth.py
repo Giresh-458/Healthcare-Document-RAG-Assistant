@@ -64,3 +64,24 @@ def render_sign_in(
                         st.error(error)
                     else:
                         st.success("Account created. Switch to the Sign in tab.")
+
+
+def render_consent(notice_text: str, accept: Callable[[], Optional[str]], decline: Callable[[], None]) -> None:
+    """Show the privacy notice and require an explicit acceptance before the app is usable."""
+    left, middle, right = st.columns([1, 3, 1])
+    with middle:
+        st.markdown("## Before you continue")
+        with st.container(height=380, border=True):
+            st.markdown(notice_text)
+        agreed = st.checkbox("I have read the privacy notice and agree to it.")
+        accept_col, decline_col = st.columns(2)
+        with accept_col:
+            if st.button("Accept and continue", type="primary", disabled=not agreed, use_container_width=True):
+                error = accept()
+                if error:
+                    st.error(error)
+                else:
+                    st.rerun()
+        with decline_col:
+            if st.button("Decline and sign out", use_container_width=True):
+                decline()

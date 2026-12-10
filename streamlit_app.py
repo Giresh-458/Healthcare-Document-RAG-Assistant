@@ -12,7 +12,7 @@ from app.bug_report import show_bug_report_dialog
 from app.system1 import SYSTEM1_PROVIDERS
 from app import auth as auth_store, oidc
 from app.proxy import forwarded_client_ip
-from app.ui_auth import render_sign_in
+from app.ui_auth import render_consent, render_sign_in
 
 load_dotenv()
 
@@ -107,6 +107,7 @@ def _sign_in(username, password):
     st.session_state.auth_expires_at = time.time() + max(60, int(data["expires_in"]) - 30)
     st.session_state.messages = []
     st.session_state.pop("auth_notice", None)
+    st.session_state.pop("consent_ok", None)
     return None
 
 
@@ -169,6 +170,7 @@ def _exchange_sso():
     st.session_state.auth_expires_at = time.time() + max(60, int(data["expires_in"]) - 30)
     st.session_state.auth_via_sso = True
     st.session_state.pop("auth_notice", None)
+    st.session_state.pop("consent_ok", None)
     return None, False
 
 
@@ -209,6 +211,42 @@ if AUTH_ENABLED:
             sso_login=st.login if _OIDC_ON else None,
             local_login=bool(_auth_config.get("local_login_enabled", True)),
         )
+        st.stop()
+
+def _sign_out_everywhere():
+    via_sso = st.session_state.get("auth_via_sso")
+    for key in ("auth_token", "auth_username", "auth_expires_at", "auth_via_sso", "sso_denied", "messages", "consent_ok", "export_zip"):
+        st.session_state.pop(key, None)
+    if via_sso:
+        st.logout()  # also ends the identity-provider session, or the next run would sign straight back in
+    else:
+        st.rerun()
+
+
+def _accept_notice(version):
+    try:
+        res = _http.post(f"{API_URL}/me/consent", json={"version": version}, headers=_api_headers(), timeout=15)
+    except requests.RequestException:
+        return "Could not reach the backend. Please try again."
+    if res.status_code != 200:
+        try:
+            return str(res.json().get("detail", "Could not record your acceptance."))
+        except ValueError:
+            return "Could not record your acceptance."
+    st.session_state["consent_ok"] = True
+    return None
+
+
+if AUTH_ENABLED and not st.session_state.get("consent_ok"):
+    try:
+        _consent = _http.get(f"{API_URL}/me/consent", headers=_api_headers(), timeout=10).json()
+        if _consent.get("required") and not _consent.get("accepted"):
+            _notice = _http.get(f"{API_URL}/privacy/notice", timeout=10).json()
+            render_consent(_notice["text"], lambda: _accept_notice(_notice["version"]), _sign_out_everywhere)
+            st.stop()
+        st.session_state["consent_ok"] = True
+    except (requests.RequestException, ValueError, KeyError):
+        st.error("Could not check the privacy notice. Please try again.")
         st.stop()
 
 # ──────────────────────── CUSTOM CSS ────────────────────────
@@ -374,18 +412,47 @@ st.markdown("""
 """, unsafe_allow_html=True)
 
 
+def _your_data_panel():
+    """Download everything held about the signed-in user, or erase it."""
+    with st.expander("Your data"):
+        st.caption("You can download a copy of your documents and activity, or permanently delete your account and everything you uploaded.")
+        if st.button("Prepare my download", use_container_width=True):
+            try:
+                res = _http.get(f"{API_URL}/me/export", headers=_api_headers(), timeout=120)
+                if res.status_code == 200:
+                    st.session_state["export_zip"] = res.content
+                else:
+                    st.error(res.json().get("detail", "Could not prepare the download."))
+            except (requests.RequestException, ValueError):
+                st.error("Could not prepare the download.")
+        if st.session_state.get("export_zip"):
+            st.download_button("Download my data (.zip)", st.session_state["export_zip"], "my-data.zip", "application/zip", use_container_width=True)
+        st.markdown("**Delete my account and all my data**")
+        confirm = st.text_input("Type your username to confirm", key="erase_confirm")
+        password = "" if st.session_state.get("auth_via_sso") else st.text_input("Password", type="password", key="erase_password")
+        if st.button("Permanently delete everything", use_container_width=True):
+            try:
+                res = _http.post(f"{API_URL}/me/erase", json={"confirm_username": confirm, "password": password}, headers=_api_headers(), timeout=120)
+            except requests.RequestException:
+                st.error("Could not reach the backend.")
+            else:
+                if res.status_code == 200:
+                    st.session_state["auth_notice"] = "Your account and all your documents have been deleted."
+                    _sign_out_everywhere()
+                else:
+                    try:
+                        st.error(res.json().get("detail", "Could not delete."))
+                    except ValueError:
+                        st.error("Could not delete.")
+
+
 # ──────────────────────── SIDEBAR ────────────────────────
 with st.sidebar:
     if AUTH_ENABLED:
         st.caption(f"Signed in as **{st.session_state.get('auth_username', '')}**")
         if st.button("Sign out", use_container_width=True):
-            via_sso = st.session_state.get("auth_via_sso")
-            for key in ("auth_token", "auth_username", "auth_expires_at", "auth_via_sso", "sso_denied", "messages"):
-                st.session_state.pop(key, None)
-            if via_sso:
-                st.logout()  # also ends the identity-provider session, or the next run would sign straight back in
-            else:
-                st.rerun()
+            _sign_out_everywhere()
+        _your_data_panel()
     col_help, col_bug = st.columns(2)
     with col_help:
         if st.button("❓ FAQ / Help", use_container_width=True, help="Open FAQ, API key setup instructions, free tier comparison, and troubleshooting"):

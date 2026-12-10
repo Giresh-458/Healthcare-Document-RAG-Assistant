@@ -76,6 +76,23 @@ def delete_upload(upload_dir: str, session_id: str, document_id: str) -> Optiona
     }
 
 
+def erase_owner_files(upload_dir: str, owner_key: str, records: Iterable[Dict]) -> int:
+    """Remove every stored file of one owner: the known uploads and any leftovers.
+
+    The sweep matches the owner's exact file-name prefix (``<owner>_``), so another
+    owner's files are never touched: owner keys have a fixed length and no underscore.
+    """
+    removed = 0
+    for record in records:
+        removed += _remove_file(upload_path(upload_dir, owner_key, record["document_id"], record["document_name"]))
+    if os.path.isdir(upload_dir):
+        prefix = f"{owner_key}_"
+        for name in os.listdir(upload_dir):
+            if name.startswith(prefix):
+                removed += _remove_file(os.path.join(upload_dir, name))
+    return removed
+
+
 def purge_expired(upload_dir: str, retention_days: int, now: Optional[float] = None) -> Dict[str, int]:
     """Apply the retention policy: delete expired chunks and stored PDFs.
 

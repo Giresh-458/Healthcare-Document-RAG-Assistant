@@ -17,6 +17,7 @@ STRICT_ENV = {
     "PRIVACY_MODE": "strict", "AUTH_ENABLED": "true", "LOCAL_LLM_MODEL": "llama3.1:8b",
     "LOCAL_LLM_BASE_URL": "http://127.0.0.1:11434/v1", "RETENTION_DAYS": "30",
     "DATA_ENCRYPTION_KEYS": base64.urlsafe_b64encode(b"k" * 32).decode(),
+    "PRIVACY_CONTACT": "privacy@hospital.example",
 }
 
 
@@ -38,6 +39,7 @@ def test_a_complete_strict_configuration_loads():
     ("LOCAL_LLM_MODEL", "LOCAL_LLM_MODEL"),
     ("RETENTION_DAYS", "RETENTION_DAYS"),
     ("DATA_ENCRYPTION_KEYS", "DATA_ENCRYPTION_KEYS"),
+    ("PRIVACY_CONTACT", "PRIVACY_CONTACT"),
 ])
 def test_strict_mode_refuses_to_start_without_its_safeguards(remove, message):
     env = {k: v for k, v in STRICT_ENV.items() if k != remove}
@@ -52,6 +54,7 @@ def test_strict_mode_refuses_to_start_without_its_safeguards(remove, message):
     ({"LOCAL_LLM_BASE_URL": "https://llm.example.com/v1"}, "not a loopback"),
     ({"LOCAL_LLM_BASE_URL": "ftp://127.0.0.1/v1"}, "http(s)"),
     ({"PRIVACY_MODE": "relaxed"}, "PRIVACY_MODE"),
+    ({"REQUIRE_CONSENT": "false"}, "REQUIRE_CONSENT"),
 ])
 def test_strict_mode_rejects_unsafe_settings(overrides, message):
     result = _config_result(**{**STRICT_ENV, **overrides})

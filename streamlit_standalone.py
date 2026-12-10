@@ -17,7 +17,8 @@ from app.rag import answer_question
 from app.system1 import get_system1_adapter
 from app.faq_content import show_faq_dialog
 from app.bug_report import show_bug_report_dialog
-from app.ui_auth import render_sign_in
+from app import data_rights, privacy
+from app.ui_auth import render_consent, render_sign_in
 
 configure_logging()
 
@@ -170,6 +171,28 @@ if config.AUTH_ENABLED:
     # The account, not a random browser ID, owns the documents.
     st.session_state.session_id = st.session_state.auth_user.owner_key
 
+    def _sign_out_everywhere():
+        via_sso = st.session_state.get("auth_via_sso")
+        for key in ("auth_user", "auth_expires_at", "auth_via_sso", "sso_denied", "messages", "consent_ok", "export_zip"):
+            st.session_state.pop(key, None)
+        if via_sso:
+            st.logout()  # also ends the identity-provider session, or the next run would sign straight back in
+        else:
+            st.rerun()
+
+    def _accept_notice(version):
+        _audit("consent_accepted", version=version)
+        auth.record_consent(st.session_state.auth_user.id, version)
+        st.session_state["consent_ok"] = True
+        return None
+
+    if config.REQUIRE_CONSENT and not st.session_state.get("consent_ok"):
+        if auth.get_consent(st.session_state.auth_user.id) == privacy.notice_version():
+            st.session_state["consent_ok"] = True
+        else:
+            render_consent(privacy.notice_text(), lambda: _accept_notice(privacy.notice_version()), _sign_out_everywhere)
+            st.stop()
+
 # ──────────────────────── CUSTOM CSS ────────────────────────
 st.markdown("""
 <style>
@@ -213,18 +236,38 @@ st.markdown("""
 </div>
 """, unsafe_allow_html=True)
 
+def _your_data_panel():
+    """Download everything held about the signed-in user, or erase it."""
+    user = st.session_state.auth_user
+    with st.expander("Your data"):
+        st.caption("You can download a copy of your documents and activity, or permanently delete your account and everything you uploaded.")
+        if st.button("Prepare my download", use_container_width=True):
+            _audit("export")
+            st.session_state["export_zip"] = data_rights.build_export(user, UPLOAD_DIR).read()
+        if st.session_state.get("export_zip"):
+            st.download_button("Download my data (.zip)", st.session_state["export_zip"], "my-data.zip", "application/zip", use_container_width=True)
+        st.markdown("**Delete my account and all my data**")
+        confirm = st.text_input("Type your username to confirm", key="erase_confirm")
+        password = "" if st.session_state.get("auth_via_sso") else st.text_input("Password", type="password", key="erase_password")
+        if st.button("Permanently delete everything", use_container_width=True):
+            try:
+                data_rights.erase_account(user, UPLOAD_DIR, confirm, password)
+            except data_rights.ErasureRefused as exc:
+                st.error(str(exc))
+            except audit.AuditError:
+                st.error("The audit trail is unavailable, so this was not carried out.")
+            else:
+                st.session_state["auth_notice"] = "Your account and all your documents have been deleted."
+                _sign_out_everywhere()
+
+
 # ──────────────────────── SIDEBAR ────────────────────────
 with st.sidebar:
     if config.AUTH_ENABLED:
         st.caption(f"Signed in as **{st.session_state.auth_user.username}**")
         if st.button("Sign out", use_container_width=True):
-            via_sso = st.session_state.get("auth_via_sso")
-            for key in ("auth_user", "auth_expires_at", "auth_via_sso", "sso_denied", "messages"):
-                st.session_state.pop(key, None)
-            if via_sso:
-                st.logout()  # also ends the identity-provider session, or the next run would sign straight back in
-            else:
-                st.rerun()
+            _sign_out_everywhere()
+        _your_data_panel()
     col_help, col_bug = st.columns(2)
     with col_help:
         if st.button("❓ FAQ / Help", use_container_width=True, help="Open FAQ, API key setup instructions, free tier comparison, and troubleshooting"):
