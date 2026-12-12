@@ -81,13 +81,16 @@ RATE_LIMIT_SYSTEM1_TEST_PER_SESSION = _int_env("RATE_LIMIT_SYSTEM1_TEST_PER_SESS
 RATE_LIMIT_SYSTEM1_TEST_GLOBAL = _int_env("RATE_LIMIT_SYSTEM1_TEST_GLOBAL", 30, minimum=0)
 
 # ── Authentication ─────────────────────────────────────────────────────────
-# With AUTH_ENABLED, every data endpoint needs a signed-in user and documents
-# belong to that user, not to a client-chosen session ID.
+# Off by default, so the app opens straight away (public demo, local use with
+# synthetic data). Set AUTH_ENABLED=true for any deployment other people can reach:
+# every data endpoint then needs a signed-in user and documents belong to that
+# user, not to a client-chosen session ID. docker-compose.yml turns it on, and
+# strict privacy mode requires it.
 def _bool_env(name: str, default: bool) -> bool:
     return os.getenv(name, str(default)).strip().lower() in {"1", "true", "yes", "on"}
 
 
-AUTH_ENABLED = _bool_env("AUTH_ENABLED", True)
+AUTH_ENABLED = _bool_env("AUTH_ENABLED", False)
 # Signs access tokens. At least 32 characters. When unset, a random key is
 # generated once and kept in DATA_DIR/.auth_secret (fine for one instance).
 AUTH_SECRET_KEY = os.getenv("AUTH_SECRET_KEY", "").strip()

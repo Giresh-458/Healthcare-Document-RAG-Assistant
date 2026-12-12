@@ -102,7 +102,7 @@ HealthRAG implements a strict conservative policy:
 
 ### Key Protections & Endpoint Security
 - **Strict HTTPS Endpoint Allowlist:** Arbitrary caller-controlled endpoint overrides are prohibited. Requests are strictly confined to verified provider endpoints (`ALLOWED_SYSTEM1_ENDPOINTS`), preventing secret exfiltration attacks.
-- **User Accounts:** With `AUTH_ENABLED=true` (the default) every data endpoint needs a signed-in user. Passwords are hashed with scrypt, an account is locked for `AUTH_LOCKOUT_MINUTES` after `AUTH_MAX_FAILED_ATTEMPTS` wrong passwords, and access tokens are HMAC-signed, expire after `AUTH_TOKEN_TTL_HOURS` and stop working when the password changes. Documents belong to the account: the server derives the owner from the token and ignores any `session_id` the client sends, so one user cannot name another user's data. With `AUTH_ENABLED=false` the old mode applies, where `session_id` is only a client-chosen isolation label and `APP_API_TOKEN` a shared gate; use it only on a trusted network.
+- **User Accounts:** Login is **off by default** so the app opens straight away (the hosted demo and local use with synthetic data). With `AUTH_ENABLED=true` (set by `docker-compose.yml`, and required by strict privacy mode) every data endpoint needs a signed-in user. Passwords are hashed with scrypt, an account is locked for `AUTH_LOCKOUT_MINUTES` after `AUTH_MAX_FAILED_ATTEMPTS` wrong passwords, and access tokens are HMAC-signed, expire after `AUTH_TOKEN_TTL_HOURS` and stop working when the password changes. Documents belong to the account: the server derives the owner from the token and ignores any `session_id` the client sends, so one user cannot name another user's data. With `AUTH_ENABLED=false` the old mode applies, where `session_id` is only a client-chosen isolation label and `APP_API_TOKEN` a shared gate; use it only on a trusted network.
 - **No Client-Side Leaks:** API keys never appear in frontend bundles, client assets, or Git.
 - **Request-Scoped Execution:** Keys are provided via the Streamlit sidebar per session and passed in the JSON request body. Keys are never saved to disk or database.
 - **No Secrets or Health Text in Logs:** The application never logs request bodies, API keys, authorization headers, questions, or document text; error logs record exception types and tracebacks. Keep `LOG_LEVEL` at `INFO` or above in production, because third-party HTTP/LLM client libraries can log request payloads at `DEBUG`.
@@ -286,6 +286,7 @@ CI (`.github/workflows/tests.yml`) also builds and health-checks the Docker imag
 ```bash
 docker build -t healthrag .
 docker run -d --name healthrag -p 8501:8501 \
+  -e AUTH_ENABLED=true \
   -e AUTH_SECRET_KEY="$(openssl rand -hex 32)" \
   -e AUTH_BOOTSTRAP_USERNAME="admin" \
   -e AUTH_BOOTSTRAP_PASSWORD="choose-a-long-passphrase" \
@@ -300,7 +301,7 @@ The API binds to `127.0.0.1` inside the container (`BACKEND_HOST`), so only the 
 `docker-compose.yml` adds a Caddy reverse proxy with automatic HTTPS in front of the app, keeps the app and API off the host's ports, and passes real client addresses through for rate limiting: `cp .env.example .env`, set `DOMAIN`, `AUTH_SECRET_KEY` and the bootstrap user, then `docker compose up -d --build`. [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md) covers certificates, trusted proxies, encrypting the data volume, encrypted backups and day-to-day operation. CI builds the stack and checks TLS, the HTTP redirect, security headers and that the app is not reachable directly.
 
 ### Checklist before exposing a deployment to other people
-- Keep `AUTH_ENABLED=true`, set `AUTH_SECRET_KEY`, and create the first user (`AUTH_BOOTSTRAP_*` or `python -m app.auth create-user`). Remove `AUTH_BOOTSTRAP_PASSWORD` from the environment afterwards. `APP_API_TOKEN` is an optional extra gate for the API.
+- Set `AUTH_ENABLED=true` (login is off by default; `docker-compose.yml` sets it for you), set `AUTH_SECRET_KEY`, and create the first user (`AUTH_BOOTSTRAP_*` or `python -m app.auth create-user`). Remove `AUTH_BOOTSTRAP_PASSWORD` from the environment afterwards. `APP_API_TOKEN` is an optional extra gate for the API.
 - Terminate TLS in front of Streamlit (reverse proxy or platform TLS). API keys typed in the sidebar travel in request bodies.
 - Mount persistent storage for `/app/data`, and back it up if the index matters.
 - Keep `LOG_LEVEL=INFO` or higher.
