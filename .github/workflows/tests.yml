@@ -50,13 +50,27 @@ jobs:
         # chromadb.PersistentClient in-process. Re-check when chromadb updates.
         #   CVE-2026-45829, CVE-2026-45833: code injection via /api/v2 collection endpoints
         #   CVE-2026-45830, CVE-2026-45831: missing tenant authorization checks
+        #
+        # Also ignored (checked 2026-12-12): four advisories on orjson 3.13.0, which is the newest
+        # release, so no fixed version exists yet. orjson is installed only because chromadb's HTTP
+        # client/server code and langsmith's tracing depend on it. This app uses chromadb's embedded
+        # client and no tracing, and never calls orjson itself: tests/test_orjson_not_reached.py
+        # fails if that stops being true. Remove these ignores as soon as a fixed orjson is released.
+        #   PYSEC-2026-4403: key collisions in orjson.loads()
+        #   PYSEC-2026-4404: heap overflow in orjson.dumps() (strings then numbers)
+        #   PYSEC-2026-4405: use-after-free in orjson.loads() on a released memoryview
+        #   PYSEC-2026-4406: heap overflow in orjson.dumps() (nested arrays)
         run: |
           sed 's/+cpu$//' constraints.txt > audit-requirements.txt
           pip-audit -r audit-requirements.txt --no-deps --disable-pip \
             --ignore-vuln CVE-2026-45829 \
             --ignore-vuln CVE-2026-45833 \
             --ignore-vuln CVE-2026-45830 \
-            --ignore-vuln CVE-2026-45831
+            --ignore-vuln CVE-2026-45831 \
+            --ignore-vuln PYSEC-2026-4403 \
+            --ignore-vuln PYSEC-2026-4404 \
+            --ignore-vuln PYSEC-2026-4405 \
+            --ignore-vuln PYSEC-2026-4406
 
   compose:
     # Builds the Docker Compose stack and checks what it promises: TLS on 443 with
