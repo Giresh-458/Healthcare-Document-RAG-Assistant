@@ -184,7 +184,9 @@ def test_token_roundtrip_expiry_and_tampering():
     claims["sub"] = "someone-else"
     forged = base64.urlsafe_b64encode(json.dumps(claims).encode()).rstrip(b"=").decode()
     assert auth.verify_token(f"{forged}.{signature}", now=1_001) is None
-    assert auth.verify_token(f"{body}.{signature[:-2]}AA", now=1_001) is None
+    # Always change the signature (a fixed replacement would sometimes equal the real one).
+    other = "B" if signature[-1] != "B" else "C"
+    assert auth.verify_token(f"{body}.{signature[:-1]}{other}", now=1_001) is None
     for junk in ("", "abc", "a.b.c", "....", None):
         assert auth.verify_token(junk) is None
 
