@@ -2,6 +2,8 @@
 
 HealthRAG is an experimental, grounded Retrieval-Augmented Generation (RAG) prototype for exploring clinical and lab document analysis. It is intended for education, portfolio demonstration, and controlled evaluation—not clinical deployment or real patient-care decisions. Use synthetic or properly de-identified documents only. It pairs a fast, non-autoregressive **System 1 decision gate** with a **System 2 LLM** (Groq / OpenAI / Gemini) to evaluate evidence sufficiency, reduce unsupported answers, and improve abstention behavior before invoking answer generation.
 
+**Live demo:** <https://healthcare-ragdoc.streamlit.app/> (hosted on Streamlit Community Cloud; it may take a few seconds to wake if idle). Click **Load Demo Report** to index the bundled synthetic lab report. Asking questions needs your own free LLM API key, entered in the sidebar (see Section 4).
+
 ---
 
 ## 1. Primary Architecture: System 1 + System 2 Workflow
@@ -337,3 +339,9 @@ The API binds to `127.0.0.1` inside the container (`BACKEND_HOST`), so only the 
 ## 10. Clinical & Regulatory Disclaimer
 
 HealthRAG is an experimental prototype for research and evaluation. It is **not** a certified medical device and is **not** intended for primary diagnosis, treatment planning, or acute clinical decision-making. Always consult a licensed physician or healthcare professional for clinical advice.
+
+---
+
+## 11. License
+
+Released under the [MIT License](LICENSE).
