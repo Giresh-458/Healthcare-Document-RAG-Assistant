@@ -42,6 +42,32 @@ def _extract_page_metadata(text: str) -> Dict[str, str]:
     return meta
 
 
+_PATIENT_LABEL_LINE = re.compile(r"(?im)^[ \t]*patient label[ \t]*:[ \t]*(.+?)[ \t]*$")
+_RECORD_HEADING = re.compile(r"(?im)^[ \t]*record[ \t]+\d+\b")
+_TRAILING_SECTION = re.compile(r"(?im)^[ \t]*(?:test|sample)?[ \t]*questions[ \t]*:?[ \t]*$")
+
+
+def _split_multi_patient_page(text: str) -> List[str]:
+    """Split a page into one segment per record when it labels several different patients.
+
+    A page that holds Patient G's and Patient H's records in one chunk can never be
+    scoped to either patient, because a chunk naming two patients is withheld from
+    single-patient answers. Pages with at most one patient label are returned whole.
+    """
+    labels = {re.sub(r"[\s./]+$", "", m.group(1)).casefold() for m in _PATIENT_LABEL_LINE.finditer(text)}
+    if len(labels) < 2:
+        return [text]
+    starts = [m.start() for m in _RECORD_HEADING.finditer(text)]
+    if len(starts) < 2:
+        starts = [m.start() for m in _PATIENT_LABEL_LINE.finditer(text)]
+    if len(starts) < 2:
+        return [text]
+    starts += [m.start() for m in _TRAILING_SECTION.finditer(text)]
+    bounds = sorted({0, len(text), *starts})
+    segments = [text[a:b].strip() for a, b in zip(bounds, bounds[1:])]
+    return [segment for segment in segments if segment]
+
+
 def chunk_text(pages: List[Dict]) -> List[Dict]:
     """
     Splits text into smaller chunks for embeddings.
@@ -63,21 +89,25 @@ def chunk_text(pages: List[Dict]) -> List[Dict]:
         if not cleaned_text:
             continue
 
-        page_chunks = text_splitter.split_text(cleaned_text)
-        for chunk in page_chunks:
-            # Extract medical entities for metadata
-            entities = MedicalNER.extract_entities(chunk)
-            entities_str = ",".join(entities) if entities else "none"
-            
-            chunks.append({
-                "text": chunk,
-                "metadata": {
-                    "document_name": page_data["document_name"],
-                    "page": page_data["page"],
-                    "medical_entities": entities_str,
-                    "report_id": page_meta.get("report_id", ""),
-                    "report_date": page_meta.get("report_date", ""),
-                }
-            })
+        segments = _split_multi_patient_page(cleaned_text)
+        for segment in segments:
+            # A multi-record page keeps each record's own report ID and date; a normal
+            # page uses the page-level values exactly as before.
+            segment_meta = page_meta if len(segments) == 1 else _extract_page_metadata(segment)
+            for chunk in text_splitter.split_text(segment):
+                # Extract medical entities for metadata
+                entities = MedicalNER.extract_entities(chunk)
+                entities_str = ",".join(entities) if entities else "none"
+
+                chunks.append({
+                    "text": chunk,
+                    "metadata": {
+                        "document_name": page_data["document_name"],
+                        "page": page_data["page"],
+                        "medical_entities": entities_str,
+                        "report_id": segment_meta.get("report_id", ""),
+                        "report_date": segment_meta.get("report_date", ""),
+                    }
+                })
 
     return chunks

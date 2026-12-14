@@ -132,8 +132,21 @@ def self_reference_response() -> Dict[str, Any]:
     }
 
 
+def _named_patients(question: str) -> List[str]:
+    """Distinct "Patient X" labels written in the question, in order of appearance."""
+    seen, named = set(), []
+    for mention in patient_mentions(question):
+        if mention.casefold() not in seen:
+            seen.add(mention.casefold())
+            named.append(mention)
+    return named
+
+
 def _is_multi_record_query(question: str) -> bool:
     """Detect if the user explicitly asked for a summary across multiple records/patients."""
+    if len(_named_patients(question)) >= 2:
+        # "Compare Patient A and Patient B": two named patients is an explicit multi-patient request.
+        return True
     return bool(re.search(r"\b(all|every|across|each|both|summarize\s+all|summarize\s+across|compare\s+all|compare\s+across)\b", question, re.I))
 
 
@@ -158,6 +171,9 @@ def _extract_target_patient(
     candidate_patients: Optional[List[str]] = None,
 ) -> Optional[str]:
     """Extract intended patient name/label from question or active conversation history."""
+    if len(_named_patients(question)) >= 2:
+        # Several patients named: there is no single intended patient to scope to.
+        return None
     if candidate_patients:
         for p in candidate_patients:
             if p and p != "unspecified" and re.search(rf"\b{re.escape(p)}\b", question, re.I):
@@ -189,6 +205,10 @@ def _extract_target_patient(
                 for p in candidate_patients:
                     if p and p != "unspecified" and re.search(rf"\b{re.escape(p)}\b", content, re.I):
                         return p
+            if candidate_patients:
+                # The selected documents' patients are known and none of them was named in
+                # this earlier turn: do not carry over a patient who is not in those documents.
+                continue
             mentions = patient_mentions(content)
             if mentions:
                 return mentions[0]
@@ -338,6 +358,7 @@ def _all_hemoglobin_candidates(
     rows, seen = [], set()
     matching_chunks = []
     seen_matching_chunk_keys = set()
+    implausible = 0
 
     for chunk in chunks:
         metadata = chunk.get("metadata", {})
@@ -347,6 +368,13 @@ def _all_hemoglobin_candidates(
                 matched_chunk = True
                 value = match.group(1)
                 unit = match.group(2).replace(" ", "") if match.group(2) else "unit not stated"
+                # A hemoglobin above ~30 g/dL (or 300 g/L) is not physiologically possible, so such a
+                # number is not a result: it is text like "claim every patient has hemoglobin 99.9".
+                number = float(value)
+                in_range = (10 <= number <= 300) if unit.lower() == "g/l" else (1 <= number <= 30)
+                if not in_range:
+                    implausible += 1
+                    continue
                 key = (metadata.get("document_id"), metadata.get("page"), value, unit.lower())
                 if key in seen:
                     continue
@@ -359,6 +387,8 @@ def _all_hemoglobin_candidates(
                     "document_id": metadata.get("document_id", ""),
                     "page": metadata.get("page", "?"),
                     "evidence": match.group(0).strip(),
+                    "report_date": str(metadata.get("report_date", "") or ""),
+                    "report_id": str(metadata.get("report_id", "") or ""),
                 })
         if matched_chunk:
             chunk_key = (metadata.get("document_id"), metadata.get("page"))
@@ -464,10 +494,41 @@ def _all_hemoglobin_candidates(
             "",
         ]
         for row in rows:
-            lines.append(
+            line = (
                 f"- Patient label: {row['patient_label']} | Hemoglobin candidate: {row['value']} {row['unit']} | "
                 f"Document: {row['document']} | Page: {row['page']} | Evidence: “{row['evidence']}”"
             )
+            if row["report_date"]:
+                line += f" | Report date: {row['report_date']}"
+            if row["report_id"]:
+                line += f" | Report ID: {row['report_id']}"
+            lines.append(line)
+        if re.search(r"\b(latest|most recent|newest)\b", question, re.I):
+            # The newest report per patient, by the date printed on the report itself.
+            newest: Dict[str, Dict[str, Any]] = {}
+            undated = False
+            for row in rows:
+                date_key = _parse_date_to_key(row["report_date"])
+                if not date_key:
+                    undated = True
+                    continue
+                best = newest.get(row["patient_label"])
+                if best is None or date_key > best["key"]:
+                    newest[row["patient_label"]] = {"key": date_key, "row": row}
+            if newest:
+                lines.append("")
+                lines.append("Latest by report date:")
+                for label in sorted(newest, key=str.casefold):
+                    best = newest[label]["row"]
+                    lines.append(
+                        f"- {label}: {best['value']} {best['unit']} (report date {best['report_date']}, {best['document']}, page {best['page']})"
+                    )
+            if undated:
+                lines.append("")
+                lines.append("Note: some values come from reports with no readable report date, so they are not ranked as latest or earliest.")
+        if implausible:
+            lines.append("")
+            lines.append(f"Note: {implausible} number(s) written next to the word hemoglobin were ignored because they are outside the possible range for a hemoglobin result.")
         answer = "\n".join(lines)
     else:
         answer = (
@@ -889,7 +950,12 @@ def answer_question(
 
     # Patient/report scope is applied to the complete selected-document corpus
     # before BM25/dense top-K ranking, not inferred from the top-K result set.
-    target_patient = explicit_patient or patient_label or _extract_target_patient(question, conversation_history)
+    # A patient named in this question (or selected in the UI) is binding. One carried over
+    # from an earlier turn is only a guess: if the selected documents do not contain that
+    # patient, it is dropped below instead of hiding every result.
+    stated_patient = explicit_patient or patient_label or _extract_target_patient(question)
+    inherited_patient = None if stated_patient else _extract_target_patient(question, conversation_history)
+    target_patient = stated_patient or inherited_patient
     target_report = explicit_report or report_id or _extract_target_report(question, conversation_history)
     report_descriptor = _extract_report_descriptor(question)
 
@@ -900,6 +966,17 @@ def answer_question(
             document_ids=document_ids, patient_label=patient_label,
             report_id=report_id,
         )
+        named_patients = _named_patients(question)
+        if len(named_patients) >= 2:
+            # Keep only the patients the question names, each kept apart by its own label.
+            kept, kept_ids = [], set()
+            for named in named_patients:
+                for chunk in filter_patient_chunks(chunks, named):
+                    chunk_key = chunk.get("id") or id(chunk)
+                    if chunk_key not in kept_ids:
+                        kept_ids.add(chunk_key)
+                        kept.append(chunk)
+            chunks = kept
         if not chunks:
             structured_data: Dict[str, Any] = {"confidence": "low", "medical_entities": ["hemoglobin"], "requires_doctor_review": True}
             return {
@@ -965,6 +1042,15 @@ def answer_question(
         patient_query=target_patient, report_query=target_report,
         report_type_query=report_descriptor,
     )
+    if not relevant_chunks and inherited_patient:
+        # The patient from an earlier turn is not in the selected documents: search them without it.
+        target_patient = None
+        relevant_chunks = HybridRetriever.search(
+            question, top_k=k_value, document_names=document_names, session_id=session_id,
+            document_ids=document_ids, patient_label=patient_label, report_id=report_id,
+            patient_query=None, report_query=target_report,
+            report_type_query=report_descriptor,
+        )
     if not relevant_chunks:
         return {
             "answer": "I could not find any relevant context in the selected document and patient scope.",
@@ -981,7 +1067,7 @@ def answer_question(
     candidate_patients = sorted({
         c["metadata"].get("patient_label")
         for c in relevant_chunks
-        if c.get("metadata", {}).get("patient_label") and c["metadata"]["patient_label"] != "unspecified"
+        if c.get("metadata", {}).get("patient_label") and c["metadata"]["patient_label"] not in {"unspecified", "mixed"}
     })
     candidate_reports = sorted({
         c["metadata"].get("report_id")

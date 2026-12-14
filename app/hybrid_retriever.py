@@ -77,6 +77,8 @@ NOT_A_PATIENT = frozenset({
     "contact", "phone", "email", "is", "was", "has", "had", "have", "does",
     "did", "with", "without", "and", "or", "of", "for", "in", "on", "to", "at",
     "from", "the", "who", "whose", "should", "must", "may",
+    # "Different patient\nPatient label: Patient H" reads as a patient called "Patient".
+    "patient", "patients",
 })
 _PATIENT_MENTION = re.compile(r"\bPatient[\s_-]+([A-Za-z0-9_-]+)\b", re.I)
 
@@ -117,7 +119,9 @@ def filter_patient_chunks(chunks: List[Dict], patient_query: Optional[str]) -> L
         chunk_identities = set()
 
         label = str(metadata.get("patient_label", "") or "").strip()
-        if label and label.casefold() != "unspecified":
+        # "mixed" marks an upload that names several patients. It is not a patient's
+        # name: counting it as one meant no patient could ever match inside such a file.
+        if label and label.casefold() not in {"unspecified", "mixed"}:
             chunk_identities.add(label)
 
         text = str(chunk.get("text", "") or "")
