@@ -4,6 +4,8 @@ HealthRAG is an experimental, grounded Retrieval-Augmented Generation (RAG) prot
 
 **Live demo:** <https://healthcare-ragdoc.streamlit.app/> (hosted on Streamlit Community Cloud; it may take a few seconds to wake if idle). Click **Load Demo Report** to index the bundled synthetic lab report. Asking questions needs your own free LLM API key, entered in the sidebar (see Section 4).
 
+![HealthRAG home screen: System 2 answer-LLM settings, System 1 decision-gate settings and the chat interface](docs/images/home.png)
+
 ---
 
 ## 1. Primary Architecture: System 1 + System 2 Workflow
