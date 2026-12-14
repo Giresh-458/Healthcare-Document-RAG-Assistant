@@ -15,3 +15,9 @@ venv/
 .env.*
 !.env.example
 .streamlit/secrets.toml
+
+# Runtime state written by the app (signing secret, user and audit databases)
+data/.auth_secret
+data/*.db
+data/*.db-*
+data/*.sqlite
