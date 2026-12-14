@@ -1009,7 +1009,9 @@ def answer_question(
     for chunk in relevant_chunks:
         for mention in patient_mentions(chunk.get("text", "")):
             distinct_patients.add(mention.title())
-        for p_match in re.finditer(r"\b((?:Mr\.|Ms\.|Mrs\.|Dr\.)\s+[A-Za-z]+)\b", chunk.get("text", ""), re.I):
+        # "Dr." is left out on purpose: in a report it names the referring doctor or the lab
+        # signatory, not a second patient (the demo report is signed "Dr. A. K. Fictus").
+        for p_match in re.finditer(r"\b((?:Mr\.|Ms\.|Mrs\.)\s+[A-Za-z]+)\b", chunk.get("text", ""), re.I):
             distinct_patients.add(p_match.group(1).strip().title())
         doc_name = chunk.get("metadata", {}).get("document_name", "")
         fn_match = re.search(r"\b(patient[_-][a-z0-9]+)\b", doc_name, re.I)

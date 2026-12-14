@@ -1726,3 +1726,60 @@ def test_selected_patient_scope_with_legacy_metadata_uses_filtered_bm25_not_empt
     assert results
     assert {chunk["metadata"]["document_id"] for chunk in results} == {"doc-b"}
     mock_collection.query.assert_not_called()
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# DOCTOR NAMES ARE NOT PATIENTS (found while testing the hosted demo)
+# ─────────────────────────────────────────────────────────────────────────────
+
+def _answering_llm():
+    mock_chat = MagicMock()
+    mock_chat.with_structured_output.return_value.invoke = lambda messages: MedicalAnswer(
+        answer="The hemoglobin value is 14 g/dl (reference 13 - 17).",
+        confidence="high",
+        medical_entities=["hemoglobin"],
+        requires_doctor_review=True,
+    )
+    return mock_chat
+
+
+def test_doctor_signature_is_not_counted_as_a_second_patient(monkeypatch):
+    """A report signed "Dr. A. K. Fictus" has one patient, so a single selected upload must be answered."""
+    chunk = _make_chunk(
+        "doc-demo", "hemoglobin-report-format.pdf", 1,
+        "HEMOGLOBIN 14 g/dl 13 - 17\n~~~ End of report ~~~\nSam Placeholder\nDr. A. K. Fictus\nDMLT, Lab Incharge",
+        patient_label="Demo Patient",
+    )
+    monkeypatch.setattr("app.rag.get_llm", lambda p, k: _answering_llm())
+    monkeypatch.setattr("app.rag.QueryRouter.classify", lambda q, m: "FACTOID")
+    monkeypatch.setattr("app.rag.HybridRetriever.search", lambda *args, **kwargs: [chunk])
+
+    result = answer_question(
+        question="What is the hemoglobin value?",
+        provider="groq",
+        api_key="gsk-key",
+        document_ids=["doc-demo"],
+    )
+    assert not result.get("clarification_required")
+    assert result["route"] != "CLARIFICATION"
+    assert "14" in result["answer"]
+
+
+def test_a_second_named_patient_in_the_text_still_requires_clarification(monkeypatch):
+    """Only doctor titles were dropped: "Mrs. Jones" in the text next to another patient label is still ambiguous."""
+    chunk = _make_chunk(
+        "doc-mixed", "combined.pdf", 1,
+        "Patient A Hemoglobin 14.2 g/dL\nMrs. Jones Hemoglobin 11.0 g/dL",
+        patient_label="Patient A",
+    )
+    monkeypatch.setattr("app.rag.get_llm", lambda p, k: _answering_llm())
+    monkeypatch.setattr("app.rag.QueryRouter.classify", lambda q, m: "FACTOID")
+    monkeypatch.setattr("app.rag.HybridRetriever.search", lambda *args, **kwargs: [chunk])
+
+    result = answer_question(
+        question="What is the hemoglobin value?",
+        provider="groq",
+        api_key="gsk-key",
+        document_ids=["doc-mixed"],
+    )
+    assert result.get("clarification_required") is True
